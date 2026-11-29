@@ -1,6 +1,25 @@
 import * as THREE from 'three';
 import { SUBMARINE } from './config.js';
 import { buildShipModel } from './ship_model.js';
+import { OCEAN_WAVE_GLSL, OCEAN_TIME } from './ocean_waves.js';
+
+// 水花 / 艉流带的顶点着色器要用海面同一套波浪场和时钟，泡沫才能贴在起伏的
+// 波面上。时钟 OCEAN_TIME 是全局共享的对象；相机位置直接引用海面材质的
+// uniform（按距离淡出短波，和海面保持一致）。
+function oceanUniforms(scene) {
+  const wu = scene.userData.water && scene.userData.water.material.uniforms;
+  return {
+    uOceanTime: OCEAN_TIME,
+    uCameraPos: (wu && wu.uCameraPos) || { value: new THREE.Vector3() },
+  };
+}
+
+// 顶点着色器共用：把贴水面的点抬到当前波面上。
+const OCEAN_LIFT_GLSL = /* glsl */`
+  uniform float uOceanTime;
+  uniform vec3 uCameraPos;
+  ${OCEAN_WAVE_GLSL}
+`;
 
 export const LEVEL_CONFIG = {
   // Hull height scaled to ~60% of the original freeboard so ships sit lower
@@ -301,6 +320,7 @@ export class Ship {
     const mat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
+      uniforms: oceanUniforms(this.scene),
       vertexShader: `
         attribute float aOpacity;
         attribute float aSize;
@@ -311,9 +331,15 @@ export class Ship {
         varying float vRot;
         varying float vSeed;
         varying float vType;
+        ${OCEAN_LIFT_GLSL}
         void main() {
           vOpacity = aOpacity; vRot = aRot; vSeed = aSeed; vType = aType;
-          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vec3 p = position;
+          // CPU 侧按静水面（y=0）模拟粒子；画的时候贴水面的泡沫直接落到当前
+          // 波面上，空中的喷溅落回水面后也停在波面上，不会被浪盖住或悬空。
+          float waveY = oceanHeight(p.xz, uOceanTime, length(p.xz - uCameraPos.xz));
+          p.y = vType > 0.5 ? waveY + 0.05 : max(p.y, waveY + 0.05);
+          vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
           gl_PointSize = aSize * (200.0 / -mvPos.z);
           gl_Position = projectionMatrix * mvPos;
         }
@@ -348,6 +374,8 @@ export class Ship {
 
     this._wakeMesh = new THREE.Points(geo, mat);
     this._wakeMesh.frustumCulled = false;
+    // 泡沫本身贴着水面，不该再出现在海面倒影里。
+    this._wakeMesh.userData.noReflect = true;
     this.scene.add(this._wakeMesh);
 
     this._initWakeTrail();
@@ -552,16 +580,20 @@ export class Ship {
     const mat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
-      uniforms: { uTime: { value: 0 } },
+      uniforms: { uTime: { value: 0 }, ...oceanUniforms(this.scene) },
       vertexShader: `
         attribute float aFade;
         attribute float aAcross;
         varying float vFade;
         varying float vAcross;
         varying vec3 vWorld;
+        ${OCEAN_LIFT_GLSL}
         void main() {
-          vFade = aFade; vAcross = aAcross; vWorld = position;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          // 尾迹带随波面起伏（CPU 只记水平位置，高度在这里取波面）。
+          vec3 p = position;
+          p.y = oceanHeight(p.xz, uOceanTime, length(p.xz - uCameraPos.xz)) + 0.07;
+          vFade = aFade; vAcross = aAcross; vWorld = p;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
         }
       `,
       fragmentShader: `
@@ -586,6 +618,7 @@ export class Ship {
     this._trailMesh = new THREE.Mesh(geo, mat);
     this._trailMesh.frustumCulled = false;
     this._trailMesh.renderOrder = 1;
+    this._trailMesh.userData.noReflect = true;
     this.scene.add(this._trailMesh);
   }
 

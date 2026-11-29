@@ -1,0 +1,26 @@
+<!doctype html>
+<html><body><pre id="out">probing…</pre>
+<script type="module">
+const out = document.getElementById('out');
+try {
+  const c = document.createElement('canvas');
+  const gl = c.getContext('webgl2', { antialias: true });
+  if (!gl) { out.textContent = 'NO WEBGL2'; }
+  else {
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    const info = {
+      renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+      vendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),
+      version: gl.getParameter(gl.VERSION),
+      maxSamples: gl.getParameter(gl.MAX_SAMPLES),
+      extColorBufferFloat: !!gl.getExtension('EXT_color_buffer_float'),
+      extColorBufferHalfFloat: !!gl.getExtension('EXT_color_buffer_half_float'),
+      anisotropy: (gl.getExtension('EXT_texture_filter_anisotropic') || {}).MAX_TEXTURE_MAX_ANISOTROPY_EXT
+        ? gl.getParameter(gl.getExtension('EXT_texture_filter_anisotropic').MAX_TEXTURE_MAX_ANISOTROPY_EXT) : 0,
+      maxTex: gl.getParameter(gl.MAX_TEXTURE_SIZE),
+      dpr: window.devicePixelRatio, w: innerWidth, h: innerHeight,
+    };
+    out.textContent = 'RESULT ' + JSON.stringify(info, null, 1);
+  }
+} catch (e) { out.textContent = 'ERR ' + e.message; }
+</script></body></html>

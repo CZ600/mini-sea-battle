@@ -126,6 +126,8 @@ export class MultiplayerEngine {
     const { renderer, cleanup: rCleanup } = createRenderer(canvas);
     this.renderer = renderer;
     this._rCleanup = rCleanup;
+    // 太阳阴影相机跟随本地舰船（开局后才创建，所以用函数每次取）。
+    renderer.setShadowTarget(() => (this.localShip && this.localShip.ship ? this.localShip.ship.mesh : null));
     const { camera, cleanup: cCleanup } = createCamera();
     this.camera = camera;
     this._cCleanup = cCleanup;
@@ -266,7 +268,8 @@ export class MultiplayerEngine {
 
     // Create terrain from server seed/islands
     this.terrain = new Terrain(this.scene, msg.terrainSeed, msg.islands);
-    this.water = createWater(this.scene);
+    // 先建地形再建海面：海面着色器要用地形高度图（见 GameEngine.init）。
+    this.water = createWater(this.scene, this.terrain);
     this._minimapTerrain = this.terrain.generateMinimapImage?.() || null;
 
     // Create torpedo manager for rendering

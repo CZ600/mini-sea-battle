@@ -181,9 +181,13 @@ export class GameEngine {
     this.camera = camera;
     this._cCleanup = cCleanup;
 
-    this.water = createWater(this.scene);
+    // 先建地形再建海面：海面着色器要用地形高度图求水柱高度（浅水水色、
+    // 拍岸浪、近岸浪高衰减）。
     this.terrain = new Terrain(this.scene, null, null);
+    this.water = createWater(this.scene, this.terrain);
     this._minimapTerrain = this.terrain.generateMinimapImage();
+    // 太阳阴影相机跟随玩家舰船（函数每次取最新的 group：升级后会换）。
+    renderer.setShadowTarget(() => (this.ship ? this.ship.mesh : null));
     this.aswIndicator = new AswAimIndicator(this.scene);
     this.audio = new AudioManager();
     this.controls = new Controls(canvas);

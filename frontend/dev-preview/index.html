@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>海战 · 画面预览</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+    canvas { display: block; }
+    #hud {
+      position: fixed; left: 12px; top: 12px; max-width: 46vw; padding: 8px 10px;
+      font: 12px/1.5 Consolas, "Microsoft YaHei", monospace; color: #dfe8ef;
+      background: rgba(6, 12, 18, 0.62); border-radius: 6px; white-space: pre-wrap;
+      pointer-events: none;
+    }
+    #hud.off { display: none; }
+    #out { display: none; }
+  </style>
+</head>
+<body>
+  <canvas id="view"></canvas>
+  <div id="hud"></div>
+  <pre id="out"></pre>
+  <script type="module" src="./preview.js"></script>
+</body>
+</html>

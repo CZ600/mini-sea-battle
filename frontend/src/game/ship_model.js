@@ -636,6 +636,15 @@ class ShipBuilder {
     this.mats = mats;
     this.batches = new Map();
     this.guns = new Map();
+    // 烟囱口与着火点（船体坐标，挂在 inner 节点下）：烟囱排烟、损伤火焰、
+    // 沉没时的殉爆都从这些位置发出来（ship_fx.js）。
+    this.funnels = [];
+    this.fires = [];
+  }
+
+  // 登记一个着火点：甲板或舱室顶上的一块地方。
+  fire(x, y, z) {
+    this.fires.push({ x, y, z });
   }
 
   batch(key) {
@@ -762,6 +771,8 @@ function addFunnel(b, x, y, z, r, h, rake = 0.16) {
   const topY = y + h * Math.cos(rake);
   const topZ = z - h * Math.sin(rake);
   b.add('dark', new THREE.CylinderGeometry(r * 0.7, r * 0.7, 0.03, 14), x, topY - 0.02, topZ, { sz: 0.72 });
+  // 烟囱口：排烟从管口冒出来。r 是管口的半径。
+  b.funnels.push({ x, y: topY, z: topZ, r: r * 0.7 });
   // 蒸汽管
   const t = b.batch('trim');
   for (const sx of [-1, 1]) {
@@ -914,6 +925,10 @@ function buildSurfaceShip(b, cfg, shipClass, deckY, deckYAt, sf, occupied) {
     mastBaseY = base + deckhouseH;
     addMast(b, 0, mastBaseY, bl * 0.3, mastH, L * 0.12, { radar: false });
     topY = mastBaseY;
+    // 着火点：舱室顶上、艏艉甲板
+    b.fire(0, base + deckhouseH, 0);
+    b.fire(0, deckYAt(L * 0.40), L * 0.40);
+    b.fire(0, deckYAt(-L * 0.40), -L * 0.40);
     // 驾驶舱顶两舷的航行灯
     for (const sx of [-1, 1]) {
       b.add('emissive', new THREE.BoxGeometry(s * 0.08, s * 0.1, s * 0.08), sx * bw * 0.42, base + deckhouseH + s * 0.08, bl * 0.36, { color: sx > 0 ? NAV_PORT : NAV_STARBOARD });
@@ -1006,6 +1021,14 @@ function buildSurfaceShip(b, cfg, shipClass, deckY, deckYAt, sf, occupied) {
       mastH = bh * 0.9;
       addFunnel(b, 0, houseTop, -bl * 0.30, Math.max(0.3, bw * 0.2), bh * 0.75);
     }
+
+    // ── 着火点：干舷建筑顶上两处、艏艉两舷的甲板各一处 ──
+    b.fire(-bw * 0.18, houseTop, -bl * 0.05);
+    b.fire(bw * 0.18, houseTop, bl * 0.10);
+    b.fire(-W * 0.28, deckYAt(-L * 0.33), -L * 0.33);
+    b.fire(W * 0.28, deckYAt(-L * 0.33), -L * 0.33);
+    b.fire(-W * 0.28, deckYAt(L * 0.36), L * 0.36);
+    b.fire(W * 0.28, deckYAt(L * 0.36), L * 0.36);
 
     // ── 桅杆 + 桅顶白灯 ──
     const mast = addMast(b, 0, mastBaseY, mastBaseZ, mastH, bw * 0.6, { platforms: isBB ? [0.38, 0.55] : [] });
@@ -1255,6 +1278,12 @@ function buildCarrier(b, cfg, deckY, deckYAt, sf) {
   }
   addBoat(b, islandX + islandW * 0.5 + boatR * 2.2, deckTop + boatR * 0.2, islZ - islL * 0.36, boatR * 1.2, islL * 0.3, 1);
 
+  // 着火点：飞行甲板上三处（中线附近，避开两舷的炮座）与舰岛顶上
+  b.fire(-fdW * 0.20, deckTop, -fdL * 0.20);
+  b.fire(fdW * 0.15, deckTop, fdL * 0.10);
+  b.fire(-fdW * 0.10, deckTop, fdL * 0.30);
+  b.fire(islandX, islTop, islZ);
+
   // 机库甲板：舷侧一排深色的大开口
   for (const sx of [-1, 1]) {
     for (let i = 0; i < 4; i++) {
@@ -1361,6 +1390,10 @@ function buildSubmarine(b, cfg, deckY, draft) {
   ], { capEnd: true }), 0, casingY + 0.03, sailZ, { rx: -Math.PI / 2, uv: 'keep', uvScale: SUPER_UV });
   const topY = casingY + sailH;
   b.add('glass', new THREE.BoxGeometry(sailW * 0.8, sailH * 0.1, 0.02), 0, casingY + sailH * 0.78, sailZ + sailL * 0.2);
+  // 着火点：围壳顶上与外壳甲板艉部
+  b.fire(0, topY, sailZ);
+  b.fire(0, casingY, -L * 0.22);
+  b.fire(0, casingY, L * 0.24);
   // 潜望镜 × 2、通气管、雷达桅
   trim.tube(-sailW * 0.22, topY - 0.02, sailZ + sailL * 0.02, -sailW * 0.22, topY + L * 0.1, sailZ + sailL * 0.02, s * 0.02, 5);
   trim.tube(sailW * 0.18, topY - 0.02, sailZ + sailL * 0.06, sailW * 0.18, topY + L * 0.13, sailZ + sailL * 0.06, s * 0.016, 5);
@@ -1388,7 +1421,8 @@ function buildSubmarine(b, cfg, deckY, draft) {
 // ============================================================================
 
 // 每个船种的船体放样参数（与旧版一致）。
-function hullOptsFor(shipClass) {
+// 各舰种的船体型线参数。航行水花（wake.js）用它求水线处的船宽。
+export function hullOptsFor(shipClass) {
   switch (shipClass) {
     case 'battleship':
       return {
@@ -1432,7 +1466,8 @@ function hullOptsFor(shipClass) {
 // 血条、名牌等由调用方直接挂在 group 下，不随船摇晃。
 // 返回：
 //   { group, mats, turrets, secondaryTurrets, aaMounts, deckY, hasBridge,
-//     scopedCameraHeight, turretSize }
+//     scopedCameraHeight, turretSize, funnels, firePoints }
+//   funnels / firePoints 是船体坐标（inner 节点下）里的烟囱口与着火点。
 export function buildShipModel(cfg, shipClass) {
   const group = new THREE.Group();
   const inner = new THREE.Group();
@@ -1550,7 +1585,21 @@ export function buildShipModel(cfg, shipClass) {
     hasBridge: isCarrier || (!!cfg.hasBridge && !isSub),
     scopedCameraHeight: info.scopedCameraHeight,
     turretSize,
+    funnels: b.funnels,
+    firePoints: b.fires,
   };
+}
+
+// 释放一艘船的全部几何与材质。材质是每艘船单独实例的（贴图是共享缓存，
+// material.dispose() 不会动贴图），所以船没了要逐个释放，否则 GPU 内存会随
+// 击沉的船数一直涨。
+export function disposeShipMesh(mesh) {
+  mesh.traverse((child) => {
+    if (child.geometry) child.geometry.dispose();
+    const m = child.material;
+    if (Array.isArray(m)) for (const x of m) x.dispose();
+    else if (m) m.dispose();
+  });
 }
 
 // ============================================================================

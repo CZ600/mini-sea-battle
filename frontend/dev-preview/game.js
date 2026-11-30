@@ -3,6 +3,9 @@
 //   mode=solo|team   ship=battleship   level=8
 //   yaw / pitch      环绕机位的偏航 / 俯仰（默认是游戏里的第三人称追尾视角）
 //   hud=0|err        不显示 / 显示错误详情
+//   auto=fire        自动前进并不停开火（核对炮口效应、尾迹在真实玩法循环里的表现）
+//   hp=30            开局后把玩家的血量设为 30%（核对损伤火焰；低于 20% 火势更大）
+//   sinkat=12 sinkn=2  开局第 12 秒让最近的 2 艘敌舰被击沉（核对沉没特效走的是真实的玩法路径）
 
 import { GameEngine } from '/src/game/engine.js';
 
@@ -34,9 +37,42 @@ engine.controls.orbitPitch = Number(params.get('pitch') || -0.18);
 let lastHud = null;
 engine.onHudUpdate = (h) => { lastHud = h; };
 
+if (params.get('auto') === 'fire') {
+  const drive = () => {
+    engine.controls.keys.w = true;
+    engine.controls.wantsFire = true;
+    requestAnimationFrame(drive);
+  };
+  requestAnimationFrame(drive);
+}
+
+// 场景钩子：见文件头的 hp / sinkat。
+const hpPct = params.get('hp');
+if (hpPct !== null && engine.ship) engine.ship.hp = engine.ship.maxHp * Number(hpPct) / 100;
+let sinkAt = params.has('sinkat') ? Number(params.get('sinkat')) * 1000 : null;
+const sinkN = Number(params.get('sinkn') || 2);
+const t0 = performance.now();
+const fxStats = () => {
+  const fx = engine.projectileManager && engine.projectileManager.fx;
+  if (!fx) return null;
+  return {
+    soft: fx.softCount, fire: fx.fireCount, sparks: fx.sparkCount, foam: fx.foamCount, tracers: fx.tracers.count,
+    explosions: fx.stats.explosions, splashes: fx.stats.splashes,
+    playerFire: engine.ship && engine.ship.shipFx ? engine.ship.shipFx.fireLevel : -1,
+  };
+};
+
 let ticks = 0;
 setInterval(() => {
   ticks++;
+  if (sinkAt !== null && performance.now() - t0 >= sinkAt) {
+    // 走真实的玩法路径：血量归零，由引擎自己的结算去击沉它
+    const list = engine.enemyManager ? engine.enemyManager.enemies.filter((e) => e.alive) : [];
+    const px = engine.ship.position.x; const pz = engine.ship.position.z;
+    list.sort((a, b) => Math.hypot(a.mesh.position.x - px, a.mesh.position.z - pz) - Math.hypot(b.mesh.position.x - px, b.mesh.position.z - pz));
+    for (const e of list.slice(0, sinkN)) e.hp = 0;
+    sinkAt = null;
+  }
   const s = engine.renderer.stats;
   const h = lastHud;
   const lines = [
@@ -51,6 +87,7 @@ setInterval(() => {
     calls: s.calls, triangles: s.triangles,
     size: [engine.renderer.domElement.width, engine.renderer.domElement.height],
     hud: h && { hp: Math.round(h.hp), enemyCount: h.enemyCount, wave: h.wave },
+    fx: fxStats(),
     ticks,
   });
 }, 500);

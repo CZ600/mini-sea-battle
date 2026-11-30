@@ -12,7 +12,20 @@
 //   exposure=0.9              曝光
 //   island=1                  在相机附近放一座岛（看浅水与拍岸浪）
 //   speed=12                  舰船航速（生成航行尾迹）
+//   move=1                    船真的往前开（默认只在原地转粒子，不出尾迹），镜头跟着船
+//   fire=1                    所有船的主炮齐射一次；fireage=0.6 是开火后过了多少秒
+//   freeze=1                  之后把时间停住（配合 fireage 拍确定的时刻）
+//   fireyaw=0 firepitch=8    炮塔指向：相对船艏的旋回角 / 俯仰角（度）；firebarrels=2 每座炮塔开几根管
 //   hud=0                     不显示调试信息
+//
+// 战斗特效演示（fx=...，可以逗号叠加；fxage=<秒> 之后截图）：
+//   fire        舰船着火：hp=<血量百分比>（默认 30；低于 20 火势更大），fireship=<第几艘>
+//   sink        舰船被击沉：sinkship=<第几艘>，fxage 就是沉没后过了多久
+//   boom        一次命中爆炸：boom=hull|ground|torpedo|air boompower=<口径> boompos=x,y,z
+//   splash      炮弹落水的水柱：splashpower=<口径> splashpos=x,z
+//   underwater  深水炸弹的水下爆炸：splashpos=x,z
+//   tracers     从各炮塔打出一轮真正的炮弹（曳光带、落水）：tracers=main|flak|all，
+//               指向用 fireyaw / firepitch，fxage 是开火后过了多久
 //
 // 渲染完成后把统计信息写进 <pre id="out">（供 --dump-dom 读取）。
 
@@ -24,6 +37,12 @@ import { Ship } from '/src/game/ship.js';
 import { SUN_DIR, ATMOSPHERE } from '/src/game/atmosphere.js';
 import { OCEAN_TIME } from '/src/game/ocean_waves.js';
 import { setGraphicsQuality } from '/src/game/graphics_settings.js';
+// 战斗特效演示要用的模块静态导入：顶层 await 会让无头浏览器在导入完成前就导出 DOM。
+import { fxOf } from '/src/game/fx.js';
+import { ProjectileManager } from '/src/game/projectile.js';
+import * as cfg from '/src/game/config.js';
+import { getTurretFireData } from '/src/game/turret.js';
+import { MuzzleFX, muzzlePower } from '/src/game/muzzle_fx.js';
 
 const params = new URLSearchParams(location.search);
 const num = (k, d) => (params.has(k) ? Number(params.get(k)) : d);
@@ -92,6 +111,21 @@ const ships = shipList.map((name, i) => {
   return ship;
 });
 if (ships[0]) renderer.setShadowTarget(() => ships[0].mesh);
+// 对照实验：nowake=1 关掉所有船的航行水花，nowake=points|ribbons|band 只关
+// 其中一部分 —— 用来量水花各项的开销。
+const nowake = params.get('nowake');
+if (nowake === '1') for (const s of ships) { s.wake.destroy(); s.wake = null; }
+else if (nowake) for (const s of ships) {
+  const hide = () => {
+    if (nowake === 'points') s.wake._wakeMesh.visible = false;
+    if (nowake === 'ribbons') s.wake._trailMesh.visible = false;
+    if (nowake === 'band') s.wake._bandMesh.visible = false;
+  };
+  hide();
+  // _updateLod 每帧会重新置可见，这里持续压住
+  const tick = s.wake.tick.bind(s.wake);
+  s.wake.tick = (dt, sh) => { tick(dt, sh); hide(); };
+}
 
 // 调试：hide=water,sky,terrain,trees,ships 逐个隐藏，定位是哪个模块出的问题。
 for (const name of (params.get('hide') || '').split(',')) {
@@ -177,13 +211,46 @@ const dome = scene.userData.skyDome;
 
 // turn=角速度（rad/s）：船一边前进一边转向，用来看转向横倾。
 const turnRate = num('turn', 0);
+const move = params.get('move') === '1';
+
+// 镜头相对领航船的偏移：船往前开时镜头跟着走。
+const lead = ships[0] || null;
+let camOffset = null;
+let tgtOffset = null;
+if (lead && move) {
+  camOffset = camera.position.clone().sub(lead.position);
+  tgtOffset = tgt.clone().sub(lead.position);
+}
+
+// 炮口效应（fire=1 时建）；空转的每一步跟着推进。
+let muzzleFx = null;
+// 战斗特效（fx=... 时建）与曳光演示用的炮弹管理器。
+let worldFx = null;
+let projMgr = null;
 
 function stepWater() {
   OCEAN_TIME.value += dt * 0.5;
+  if (muzzleFx) muzzleFx.update(dt);
+  if (projMgr) projMgr.update(dt, null, []);          // 里面会推进特效池
+  else if (worldFx) worldFx.update(dt);
+  else if (scene.userData._fx) scene.userData._fx.update(dt);   // 舰船自己的排烟
   dome.material.uniforms.time.value = OCEAN_TIME.value;
+  if (lead && move) {
+    lead.position.x += Math.sin(lead.heading) * speed * dt;
+    lead.position.z += Math.cos(lead.heading) * speed * dt;
+    lead.mesh.position.set(lead.position.x, 0, lead.position.z);
+    tgt.set(lead.position.x + tgtOffset.x, tgtOffset.y, lead.position.z + tgtOffset.z);
+    camera.position.set(tgt.x + camOffset.x, tgt.y + camOffset.y, tgt.z + camOffset.z);
+    camera.lookAt(tgt);
+    camera.updateMatrixWorld();
+  }
   water.material.uniforms.uCameraPos.value.copy(camera.position);
   for (const s of ships) {
-    s.tickWake(dt);
+    if (!s.alive) s.updateSinking(dt);
+    // 沉没中的船不再前进，也不再拖出新的尾迹（与引擎里的做法一致）
+    if (s.alive) s.tickWake(dt);
+    else if (s.wake) s.wake.tick(dt, null);
+    s.tickFx(dt);
     if (turnRate) {
       s.heading += turnRate * dt;
       s.mesh.rotation.y = s.heading;
@@ -194,6 +261,127 @@ function stepWater() {
 }
 // 先空转一段让尾迹铺开（不渲染）
 for (let i = 0; i < preroll; i++) stepWater();
+
+// ── 开火演示：把每座炮塔转到指定指向，从每根炮管的炮口触发炮口效应，再让
+// 船继续开 fireage 秒 —— 用来拍开火之后各个时刻的画面。──
+if (params.get('fire') === '1') {
+  muzzleFx = new MuzzleFX(scene);
+  const yaw = num('fireyaw', 0) * DEG;
+  const pitch = num('firepitch', 8) * DEG;
+  const nBarrels = Math.max(1, Math.min(3, num('firebarrels', 2)));
+  const only = params.get('fireship');      // 只让第几艘船开火（默认全部）
+  for (const [si, s] of ships.entries()) {
+    if (only !== null && Number(only) !== si) continue;
+    for (const t of s.turrets) {
+      t.currentYaw = yaw;
+      t.currentPitch = pitch;
+      t.group.rotation.y = yaw;
+      t.barrelPivot.rotation.x = -pitch;
+    }
+    s.mesh.updateMatrixWorld(true);
+    for (const t of s.turrets) {
+      for (let b = 0; b < Math.min(nBarrels, t.barrels.length); b++) {
+        const { origin, direction } = getTurretFireData(t, s.heading, b);
+        muzzleFx.blast(origin, direction, muzzlePower('shell', s.damage));
+      }
+    }
+  }
+  for (let i = 0; i < Math.round(num('fireage', 0.6) / dt); i++) stepWater();
+}
+
+// ── 战斗特效演示（见文件头的 fx= 参数）──
+const fxList = (params.get('fx') || '').split(',').filter(Boolean);
+if (fxList.length) {
+  worldFx = fxOf(scene);
+  // 对照实验：nofx=tracers,soft,fire,sparks,foam 把对应的特效网格挪到镜头不渲染的图层
+  const off = (params.get('nofx') || '').split(',');
+  const hide = (m) => { if (m) m.layers.set(31); };
+  for (const n of off) {
+    if (n === 'tracers') hide(worldFx.tracers._mesh);
+    if (n === 'soft') { hide(worldFx.soft._main && worldFx.soft._main.mesh); hide(worldFx.soft._refl && worldFx.soft._refl.mesh); }
+    if (n === 'fire') hide(worldFx.fire._mesh);
+    if (n === 'sparks') hide(worldFx.sparks._mesh);
+    if (n === 'foam') hide(worldFx.foam._mesh);
+  }
+  const only = (key) => {
+    const v = params.get(key);
+    return v === null ? null : Number(v);
+  };
+  for (const name of fxList) {
+    if (name === 'fire') {
+      const pick = only('fireship');
+      for (const [si, s] of ships.entries()) {
+        if (pick !== null && pick !== si) continue;
+        s.hp = s.maxHp * num('hp', 30) / 100;
+      }
+    } else if (name === 'sink') {
+      const pick = only('sinkship');
+      for (const [si, s] of ships.entries()) {
+        if (pick !== null && pick !== si) continue;
+        s.sink();
+      }
+    } else if (name === 'boom') {
+      // boomon=<炮塔序号>：在领航船的那座炮塔上炸（看爆炸相对舰体的大小）
+      let bx; let by; let bz;
+      const on = only('boomon');
+      if (on !== null && ships[0] && ships[0].turrets[on]) {
+        ships[0].mesh.updateMatrixWorld(true);
+        const w = ships[0].turrets[on].group.getWorldPosition(new THREE.Vector3());
+        bx = w.x; by = w.y + 0.6; bz = w.z;
+      } else {
+        [bx, by, bz] = vec('boompos', [0, 4, 15]);
+      }
+      worldFx.explosion(bx, by, bz, params.get('boom') || 'hull', num('boompower', 1.6), null);
+    } else if (name === 'splash') {
+      const [sx, sz] = vec('splashpos', [0, 25]);
+      worldFx.splash(sx, sz, num('splashpower', 1.5));
+    } else if (name === 'underwater') {
+      const [sx, sz] = vec('splashpos', [0, 25]);
+      worldFx.underwaterBlast(sx, sz, num('splashpower', 1.5));
+    } else if (name === 'tracers') {
+      const which = params.get('tracers') || 'main';
+      const yaw = num('fireyaw', 0) * DEG;
+      const pitch = num('firepitch', 4) * DEG;
+      const flakPitch = num('flakpitch', 70) * DEG;
+      projMgr = new ProjectileManager(scene, terrain, null);
+      for (const [si, s] of ships.entries()) {
+        const owner = si === 0 ? 'player' : 'enemy';
+        if (which === 'main' || which === 'all') {
+          for (const t of s.turrets) { t.currentYaw = yaw; t.currentPitch = pitch; t.group.rotation.y = yaw; t.barrelPivot.rotation.x = -pitch; }
+          for (const t of s.secondaryTurrets) { t.currentYaw = yaw; t.currentPitch = pitch; t.group.rotation.y = yaw; t.barrelPivot.rotation.x = -pitch; }
+          s.mesh.updateMatrixWorld(true);
+          for (const t of s.turrets) {
+            for (let b = 0; b < t.barrels.length; b++) {
+              const { origin, direction } = getTurretFireData(t, s.heading, b);
+              projMgr.fire(origin, direction, s.damage, owner, cfg.getMuzzleSpeed(s.shipClass), cfg.getCannonDrag(s.shipClass), 'shell');
+            }
+          }
+          for (const t of s.secondaryTurrets) {
+            for (let b = 0; b < t.barrels.length; b++) {
+              const { origin, direction } = getTurretFireData(t, s.heading, b);
+              projMgr.fire(origin, direction, cfg.SECONDARY.damage, owner, cfg.SECONDARY.muzzleSpeed, cfg.SECONDARY.drag, 'secondary');
+            }
+          }
+        }
+        if (which === 'flak' || which === 'all') {
+          const aa = cfg.getClassAa(s.shipClass);
+          const tier = aa ? cfg.getAaTier(aa.tier) : null;
+          if (tier) {
+            for (const m of s.aaMounts) { m.currentYaw = yaw + 0.3; m.currentPitch = flakPitch; m.group.rotation.y = yaw + 0.3; m.barrelPivot.rotation.x = -flakPitch; }
+            s.mesh.updateMatrixWorld(true);
+            for (const m of s.aaMounts) {
+              for (let b = 0; b < m.barrels.length; b++) {
+                const { origin, direction } = getTurretFireData(m, s.heading, b);
+                projMgr.fire(origin, direction, tier.damage, owner, tier.muzzleSpeed, cfg.AA_DRAG, 'flak');
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  for (let i = 0; i < Math.round(num('fxage', 0.5) / dt); i++) stepWater();
+}
 
 const gl = renderer.getContext();
 const px = new Uint8Array(4);
@@ -227,9 +415,13 @@ if (params.get('showrt')) {
   };
 }
 
+// freeze=1：渲染完成后不再推进模拟（截图的时刻不确定，要拍开火后第 N 毫秒
+// 的画面就得把时间停在那里）。
+const freeze = params.get('freeze') === '1';
+
 // 统计完成后继续渲染：无头浏览器截图的时刻不确定，画布里要始终有完整的一帧。
 function idle() {
-  stepWater();
+  if (!freeze) stepWater();
   renderer.render(scene, camera);
   if (blitReflection) blitReflection();
   requestAnimationFrame(idle);
@@ -271,6 +463,22 @@ function finish() {
     gl: gl.getParameter(gl.VERSION),
     ships: ships.map((s2) => `${s2.shipClass || 'generic'} L${s2.shipLength}m × ${s2.shipWidth}m`),
   };
+  // 特效池里此刻的粒子数，以及各个顶点缓冲里非有限值（NaN / Infinity）的个数
+  const wfx = scene.userData._fx;
+  if (wfx) {
+    info.fx = { soft: wfx.softCount, fire: wfx.fireCount, sparks: wfx.sparkCount, foam: wfx.foamCount, tracers: wfx.tracers.count };
+    const bad = (arr) => { let c = 0; for (let i = 0; i < arr.length; i++) if (!Number.isFinite(arr[i])) c++; return c; };
+    const t = wfx.tracers;
+    const tb = t._buf.array;
+    let tmax = 0;
+    for (let i = 0; i < tb.length; i++) { const v = Math.abs(tb[i]); if (Number.isFinite(v) && v > tmax) tmax = v; }
+    info.fxBad = {
+      tracers: bad(tb), tracerMax: +tmax.toFixed(1), tracerActive: t._active,
+      softA: wfx.soft._refl ? bad(wfx.soft._refl.attr.iPos.array) : 0,
+      softB: wfx.soft._main ? bad(wfx.soft._main.attr.iPos.array) : 0,
+      fire: bad(wfx.fire._mesh.geometry.attributes.iPos.array),
+    };
+  }
   // 材质诊断：第一艘船的每个网格用了什么材质、贴图多大、几何有多少顶点
   info.meshes = [];
   ships[0]?.mesh.traverse((o) => {
@@ -337,6 +545,7 @@ if (params.get('perf') === '1') {
     const groups = {
       water: [water], sky: [dome], terrain: [terrain.mesh],
       trees: [...terrain.treeMeshes], ships: ships.map((s) => s.mesh),
+      wake: ships.map((s) => s.wake).filter(Boolean),
     };
     const stat = (a) => { const s = [...a].sort((x, y) => x - y); return { min: s[0], median: s[s.length >> 1], n: s.length }; };
     if (ab) {
@@ -345,10 +554,10 @@ if (params.get('perf') === '1') {
       const off = [];
       for (let i = 0; i < n; i++) {
         const v = i % 2 === 0;
-        for (const o of objs) o.visible = v;
+        for (const o of objs) { if (o.enabled !== undefined) o.enabled = v; else o.visible = v; }
         (v ? on : off).push(timed());
       }
-      for (const o of objs) o.visible = true;
+      for (const o of objs) { if (o.enabled !== undefined) o.enabled = true; else o.visible = true; }
       abInfo = { on: stat(on.slice(4)), off: stat(off.slice(4)) };
     } else {
       const tiers = abq.split(',');
@@ -373,12 +582,27 @@ if (params.get('perf') === '1') {
     size: [renderer._r.domElement.width, renderer._r.domElement.height],
     ships: ships.length,
     frameMsAll: perf,
+    frameMsWarm: warm,
     ab: abInfo,
     frameMsGpuMean: +(warm.reduce((a, b) => a + b, 0) / Math.max(1, warm.length)).toFixed(2),
     frameMsGpuMax: Math.max(...warm),
   };
   document.getElementById('out').textContent = 'STATS ' + JSON.stringify(info);
   document.body.dataset.done = '1';
+} else if (params.get('sync') !== '0') {
+  // 同步模式（特效演示的默认）：不等 rAF，直接同步连渲几帧再写统计。无头浏览器
+  // 里 rAF 链偶尔不触发，统计就读不到；而且同步渲染停下的时刻一定就是 fxage
+  // 那一刻（rAF 空转会在截图前把模拟继续往前推）。sync=0 回到 rAF 链。
+  for (let i = 0; i < frames; i++) {
+    if (!freeze) stepWater();
+    const t0 = performance.now();
+    renderer.render(scene, camera);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    times.push(performance.now() - t0);
+    frame++;
+  }
+  finish();
+  requestAnimationFrame(idle);
 } else {
   requestAnimationFrame(step);
 }

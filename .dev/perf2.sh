@@ -15,7 +15,7 @@ CH="/c/Program Files/Google/Chrome/Application/chrome.exe"
 import sys, json, statistics
 n = $N
 s = json.loads(sys.stdin.read().split('STATS ', 1)[1])
-w = s['frameMsAll'][n:]
+w = s.get('frameMsWarm') or s['frameMsAll'][n:]
 w.sort()
 print('%-3s scale %.2f calls %4d tris %7d | min %6.2f  p25 %6.2f  median %6.2f  max %6.2f ms' % (
     s['tier'], s['scale'], s['calls'], s['triangles'], w[0], w[len(w) // 4], statistics.median(w), w[-1]))

@@ -5,6 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import * as THREE from 'three';
 import { ProjectileManager } from '../projectile.js';
+import { SOFT_KIND, FIRE_KIND } from '../fx_pools.js';
 
 const AA_SPEED = 220;
 const AA_DRAG = 0.10;
@@ -39,6 +40,15 @@ function runUntilClear(mgr, squadrons, maxSteps = 1000) {
   return steps;
 }
 
+// 这一刻特效池里活着的粒子各是什么种类。
+function kinds(fx) {
+  const soft = new Set();
+  for (let i = 0; i < fx.soft._max; i++) if (fx.soft._alive[i]) soft.add(fx.soft._kind[i]);
+  const fire = new Set();
+  for (let i = 0; i < fx.fire._max; i++) if (fx.fire._alive[i]) fire.add(fx.fire._kind[i]);
+  return { soft, fire };
+}
+
 describe('Flak air-burst', () => {
   it('a missed flak shell bursts at the apex instead of splashing into the sea', () => {
     const { mgr } = makeManager();
@@ -47,8 +57,29 @@ describe('Flak air-burst', () => {
     runUntilClear(mgr, []);
 
     expect(mgr.projectiles.length).toBe(0);   // died mid-air
-    expect(mgr._splashes.length).toBe(0);     // never reached the sea
-    expect(mgr.explosions.length).toBe(2);    // flash + lingering smoke puff
+    expect(mgr.fx.stats.splashes).toBe(0);    // never reached the sea
+    expect(mgr.fx.stats.explosions).toBe(1);  // one burst, in the air
+    expect(mgr.fx.stats.last.kind).toBe('air');
+    expect(mgr.fx.stats.last.y).toBeGreaterThan(20);   // at the apex, well above the muzzle
+  });
+
+  it('an air-burst is a flash plus a lingering black smoke puff', () => {
+    const { mgr } = makeManager();
+    mgr.spawnFlakBurst(new THREE.Vector3(0, 80, 0), false);
+    expect(mgr.fx.fire.count).toBeGreaterThan(0);     // the flash / fireball
+    expect(mgr.fx.soft.count).toBeGreaterThan(0);     // the smoke puff
+    const k = kinds(mgr.fx);
+    expect(k.fire.has(FIRE_KIND.flash)).toBe(true);
+    for (const kd of k.soft) expect(kd).toBe(SOFT_KIND.smoke);
+    // The smoke is dark (soot), not the pale propellant smoke
+    const p = mgr.fx.soft._p;
+    for (let i = 0; i < mgr.fx.soft._max; i++) {
+      if (mgr.fx.soft._alive[i]) expect(p.tint[i]).toBeLessThan(-0.6);
+    }
+    // The flash is over in a blink; the smoke lingers for a couple of seconds
+    for (let i = 0; i < 12; i++) mgr.update(0.05, null, []);
+    expect(mgr.fx.fire.count).toBe(0);
+    expect(mgr.fx.soft.count).toBeGreaterThan(0);
   });
 
   it('a missed flak burst is silent (no explosion sound)', () => {
@@ -68,6 +99,10 @@ describe('Flak air-burst', () => {
 
     expect(sq.damageTaken.length).toBe(1);    // proximity fuse connected
     expect(calls.playExplosion).toBeGreaterThanOrEqual(1);
-    expect(mgr.explosions.length).toBe(2);    // burst visuals at the hit point
+    // burst visuals at the hit point — right next to the squadron
+    const last = mgr.fx.stats.last;
+    expect(last.kind).toBe('air');
+    expect(last.power).toBeGreaterThan(0.9);
+    expect(Math.hypot(last.x - sq.position.x, last.y - sq.position.y, last.z - sq.position.z)).toBeLessThan(16);
   });
 });

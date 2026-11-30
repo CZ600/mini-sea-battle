@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { applyHalfLambert } from './scene.js';
 import { CARRIER, getAirGroupConfig } from './config.js';
 import { GRAVITY } from './config.js';
+import { fxOf } from './fx.js';
 
 // A carrier fields TWO independent squadrons that fly at the same time:
 //   - 鱼雷机 (torpedo bombers): drop torpedoes.
@@ -391,6 +392,13 @@ export class Squadron {
     this.alive = false;
     this.hp = 0;
     this.autoPilot = false;
+    // 被击落的飞机在空中炸开；撞进海里的砸出一大朵水花
+    const fx = fxOf(this.scene);
+    if (this.shotDown || this.position.y > 8) {
+      fx.explosion(this.position.x, this.position.y, this.position.z, 'air', 1.5);
+    } else {
+      fx.splash(this.position.x, this.position.z, 1.1);
+    }
     this.mesh.visible = false;
     if (this._torpGuide) this._torpGuide.visible = false;
     if (this._torpFan) this._torpFan.visible = false;

@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { createScene, createRenderer, createCamera, applyHalfLambert } from './scene.js';
+import { createScene, createRenderer, createCamera } from './scene.js';
 import { createWater } from './water.js';
 import { Terrain } from './terrain.js';
 import { Controls } from './controls.js';
@@ -9,11 +9,12 @@ import { InputSender } from './input_sender.js';
 import { EntityInterpolator } from './entity_interpolator.js';
 import { reconcile } from './reconciliation.js';
 import { BASE_MAX_SPEED, getMuzzleSpeed, getCannonDrag } from './config.js';
-import { CARRIER, getAirGroupConfig, SECONDARY, getClassAsw, getAswTier, clampAswAim } from './config.js';
+import { CARRIER, getAirGroupConfig, SECONDARY, SUBMARINE, getClassAsw, getAswTier, clampAswAim } from './config.js';
 import { Ship, CLASS_CONFIG, getDriftConfig } from './ship.js';
 import { turretCanAim, applyCannonSpread, getTurretFireData, aimTurretsAtPoint, aimTurretList, aimAaMountAtPoint } from './turret.js';
-import { ProjectileManager, weaponVisuals } from './projectile.js';
-import { TorpedoManager, TORPEDO_TIERS } from './torpedo.js';
+import { ProjectileManager, splashPower } from './projectile.js';
+import { muzzlePower } from './muzzle_fx.js';
+import { TorpedoManager, TORPEDO_TIERS, makeTorpedoMesh, makeTorpedoMarkerMaterial } from './torpedo.js';
 import { Squadron } from './aircraft.js';
 import { AswAimIndicator, makeAswPlaneMesh } from './asw.js';
 import { updateFpsEMA } from './fps.js';
@@ -80,8 +81,13 @@ export class MultiplayerEngine {
     this._torpedoCooldowns = [];
     this._localProjMgr = null;
     this._minimapTerrain = null;
-    this._projectileMeshes = new Map(); // id -> { mesh, trail, trailData }
-    this._projVisualCache = new Map();  // `${weapon}|mine` -> { geometry, material }
+    // 服务器权威的炮弹：id → { trail, weapon, x y z px py pz t dt }。只有曳光带
+    // （所有带画在同一个网格里），没有单独的弹体网格。
+    this._projectileMeshes = new Map();
+    // 刚从快照里消失的炮弹：等这一帧的命中事件到齐，再判断是落水还是打中了东西
+    this._vanished = [];
+    // 按弹道推算出、还没到点的落水水柱：{ at, x, z, power }
+    this._pendingSplashes = [];
     this.torpedoManager = null;
     this._myRespawns = 0;
     this._localTeam = null;
@@ -449,8 +455,9 @@ export class MultiplayerEngine {
       // Track local team for friend/foe detection
       this._localTeam = serverState.team ?? null;
 
-      // Show ship on first snapshot
-      if (!this.localShip.ship.mesh.visible) {
+      // Show ship on first snapshot. 船沉完之后模型会被藏起来，那一阵不能再被
+      // 这一步翻出来 —— 只在服务器说它活着时才显示。
+      if (serverState.alive && !this.localShip.ship.mesh.visible) {
         this.localShip.pos_x = serverState.x;
         this.localShip.pos_z = serverState.z;
         this.localShip.heading = serverState.h;
@@ -491,15 +498,22 @@ export class MultiplayerEngine {
         this.localShip.speed = 0;
         this._eliminated = false;
         if (this.localShip.ship) {
+          // 从沉没状态恢复：姿态复位、模型重新可见
+          this.localShip.ship.revive();
           this.localShip.ship.mesh.position.set(serverState.x, 0, serverState.z);
           this.localShip.ship.mesh.rotation.y = serverState.h;
-          this.localShip.ship.mesh.visible = true;
           this.localShip.ship.position.set(serverState.x, 0, serverState.z);
         }
       } else if (serverState.alive) {
         reconcile(this.localShip, serverState, this.inputSender.getPendingInputs());
         this.localShip.hp = serverState.hp;
         this.localShip.max_hp = serverState.mhp;
+      }
+
+      // 血量同步到船的对象上：损伤火焰（血量低于 50% 着火）按它决定火势。
+      if (this.localShip.ship) {
+        this.localShip.ship.hp = this.localShip.hp;
+        this.localShip.ship.maxHp = this.localShip.max_hp;
       }
     }
 
@@ -532,24 +546,27 @@ export class MultiplayerEngine {
     // Process events — render a visual explosion at the server-authoritative
     // impact point for every hit (so you see all combat, not just your own),
     // but only play the explosion sound when the local player is involved.
+    const hitMarks = [];
     if (msg.evts) {
       const me = String(this._myId ?? '');
+      const fx = this._localProjMgr ? this._localProjMgr.fx : null;
       for (const evt of msg.evts) {
+        const hasPos = typeof evt.x === 'number' && typeof evt.z === 'number';
+        const ex = evt.x;
+        const ey = evt.y;
+        const ez = evt.z;
         // Depth-charge detonation: always render the big delayed underwater
         // burst (even a clean miss explodes), regardless of whether it hit.
         if (evt.type === 'asw_blast') {
-          if (typeof evt.x === 'number' && typeof evt.z === 'number') {
-            const pos = new THREE.Vector3(evt.x, 0, evt.z);
-            this._localProjMgr?.spawnExplosion(pos, 0x66ccff, 14);
-            this._localProjMgr?._createSplash(pos);
-          }
+          if (hasPos) fx?.underwaterBlast(ex, ez, 1.5);
           continue;
         }
         // Flak air-burst: a shell that topped out without connecting pops at
         // the apex of its arc — silent black puff (misses make no sound).
         if (evt.type === 'flak_burst') {
-          if (typeof evt.x === 'number') {
-            this._localProjMgr?.spawnFlakBurst(new THREE.Vector3(evt.x, evt.y ?? 60, evt.z));
+          if (hasPos) {
+            fx?.explosion(ex, ey ?? 60, ez, 'air', 0.5);
+            hitMarks.push({ x: ex, y: ey ?? 60, z: ez });
           }
           continue;
         }
@@ -557,13 +574,15 @@ export class MultiplayerEngine {
         // (air_destroyed): burst at the server-authoritative point. Sound only
         // when the local player is involved (attacker or squadron owner).
         if (evt.type === 'air_hit' || evt.type === 'air_destroyed') {
-          if (typeof evt.x === 'number') {
-            this._localProjMgr?.spawnFlakBurst(new THREE.Vector3(evt.x, evt.y ?? 80, evt.z), true);
+          const destroyed = evt.type === 'air_destroyed';
+          if (hasPos) {
+            fx?.explosion(ex, ey ?? 80, ez, 'air', destroyed ? 1.5 : 0.95);
+            hitMarks.push({ x: ex, y: ey ?? 80, z: ez });
           }
           const target = String(evt.target ?? '');
           const attacker = String(evt.attacker ?? evt.destroyed_by ?? '');
           if (target === me || attacker === me) {
-            this.audio.playExplosion(this._distToLocalShip(evt.x, evt.z));
+            this.audio.playExplosion(this._distToLocalShip(ex, ez));
           }
           continue;
         }
@@ -591,17 +610,18 @@ export class MultiplayerEngine {
         // Hit detection runs server-side, so always trust the provided
         // coordinates. Fall back gracefully if a coordinate is missing
         // (older snapshots / ram events without coords).
-        if (typeof evt.x === 'number' && typeof evt.z === 'number') {
-          const pos = new THREE.Vector3(evt.x, evt.y ?? 2, evt.z);
+        if (hasPos) {
+          hitMarks.push({ x: ex, y: ey ?? 2, z: ez });
           if (evt.weapon === 'torpedo') {
-            // Bigger, water-surface blast for torpedoes.
-            this._localProjMgr?.spawnExplosion(pos, 0xff6622, 9);
+            // 水线上的爆炸：火球 + 沿舰体炸开的水柱
+            fx?.explosion(ex, 0.6, ez, 'torpedo', 1.3);
           } else if (evt.weapon === 'ram') {
-            this._localProjMgr?.spawnExplosion(pos, 0xff8844, 3);
-          } else if (isDestroyed) {
-            this._localProjMgr?.spawnExplosion(pos, 0xff2200, 10);
+            fx?.explosion(ex, ey ?? 1, ez, 'hull', 0.8);
+          } else if (evt.weapon === 'depth_charge') {
+            // 水下爆炸的画面已经由同一帧的 asw_blast 事件给出
           } else {
-            this._localProjMgr?.spawnExplosion(pos, 0xff4400, 6);
+            // 致命的一击本身；随后的殉爆、火灾与沉没由 ship.sink() 安排
+            fx?.explosion(ex, ey ?? 2, ez, 'hull', isDestroyed ? 1.6 : 1.3);
           }
         }
 
@@ -610,7 +630,7 @@ export class MultiplayerEngine {
         // local player's ship so far-away hits read as a muffled rumble.
         const target = String(evt.target ?? '');
         if (target === me || attacker === me) {
-          const dist = this._distToLocalShip(evt.x, evt.z);
+          const dist = this._distToLocalShip(ex, ez);
           if (evt.weapon === 'torpedo') {
             this.audio.playTorpedoHit(dist);
           } else {
@@ -630,6 +650,90 @@ export class MultiplayerEngine {
         }
       }
     }
+    // 这一帧从快照里消失的炮弹：曳光带散掉；落水的按弹道在落点补一朵水柱
+    this._resolveVanished(hitMarks);
+  }
+
+  // 从这一帧快照里消失的炮弹。它若是在低处、正在下坠时没的，而这一帧的命中
+  // 事件又都不在它附近，那就是落水了：按最近两帧的位置估出速度，算出落点与
+  // 落水时刻，到点在那儿补一朵水柱（服务器不发落水事件）。
+  _resolveVanished(hitMarks) {
+    const gone = this._vanished;
+    if (!gone.length) return;
+    const fx = this._localProjMgr && this._localProjMgr.fx;
+    const now = performance.now();
+    for (const e of gone) {
+      if (!fx) continue;
+      fx.tracers.fade(e.trail);
+      // 深弹的爆炸由 asw_blast 事件给出；在很高的地方没的（高炮空炸、被击落的
+      // 飞机）另有事件
+      if (e.weapon === 'depth_charge' || e.y > 40) continue;
+      let hit = false;
+      for (const m of hitMarks) {
+        const dx = m.x - e.x;
+        const dy = m.y - e.y;
+        const dz = m.z - e.z;
+        if (dx * dx + dy * dy + dz * dz < 30 * 30) { hit = true; break; }
+      }
+      if (hit) continue;
+      const dt = e.dt;
+      if (!(dt > 0.001)) continue;
+      const vy = (e.y - e.py) / dt;
+      if (vy > -3) continue;                     // 不在下坠：多半是被什么截住了
+      // y + vy·t − ½gt² = 0 的正根
+      const t = (vy + Math.sqrt(vy * vy + 2 * 9.8 * Math.max(e.y, 0))) / 9.8;
+      if (!(t > 0) || t > 2.5) continue;
+      this._pendingSplashes.push({
+        at: now + t * 1000,
+        x: e.x + ((e.x - e.px) / dt) * t,
+        z: e.z + ((e.z - e.pz) / dt) * t,
+        power: splashPower(e.weapon, 40),
+      });
+    }
+    gone.length = 0;
+  }
+
+  // 服务器权威的炮弹没有经过本机的 fire()：第一次在快照里看到一枚新炮弹时
+  // 在炮口补一个炮口效应。快照 50ms 一帧，炮弹已经飞出了炮口几米到十几米
+  // （副炮最快）；其他玩家的炮塔在本机并不随瞄准转动，所以按"炮塔耳轴 →
+  // 炮弹"的方向把炮口定在炮管长度处。发射者不明（NPC、旧快照）时就放在
+  // 炮弹此刻的位置。
+  _spawnRemoteMuzzle(p) {
+    const mgr = this._localProjMgr;
+    if (!mgr || !mgr.muzzle) return;
+    const w = p.w || 'shell';
+    if (w !== 'shell' && w !== 'secondary' && w !== 'flak') return;
+    const owner = this.otherShips[p.owner] && this.otherShips[p.owner].ship;
+    const pos = new THREE.Vector3(p.x, p.y, p.z);
+    let origin = pos;
+    const dir = new THREE.Vector3(0, 0.6, 0.8);
+    let power = muzzlePower(w, 40);
+    if (owner && w !== 'flak') {
+      const mounts = w === 'secondary' ? owner.secondaryTurrets : owner.turrets;
+      const pivot = new THREE.Vector3();
+      let bestD2 = Infinity;
+      let bestT = null;
+      for (const t of mounts) {
+        t.body.getWorldPosition(pivot);
+        const d2 = pivot.distanceToSquared(pos);
+        if (d2 < bestD2) { bestD2 = d2; bestT = t; }
+      }
+      if (bestT && bestD2 < 90 * 90) {
+        bestT.body.getWorldPosition(pivot);
+        dir.copy(pos).sub(pivot);
+        if (dir.lengthSq() > 1e-4) {
+          dir.normalize();
+          origin = pivot.addScaledVector(dir, bestT.barrelLen);
+          power = muzzlePower(w, owner.damage);
+        } else {
+          origin = pos;
+          dir.set(0, 0.6, 0.8);
+        }
+      } else {
+        origin = pos;
+      }
+    }
+    mgr.muzzle.blast(origin, dir, power);
   }
 
   _updateProjectileVisuals(projs) {
@@ -638,124 +742,63 @@ export class MultiplayerEngine {
     // weapons WITHOUT local prediction (flak, depth charges, bombs) render the
     // server copy even for the local player, so you can watch your own AA fire.
     const myId = String(this._myId ?? '');
-    const remote = this._localProjMgr
+    const mgr = this._localProjMgr;
+    const remote = mgr
       ? projs.filter(p => {
           if (String(p.owner) !== myId) return true;
           const w = p.w || 'shell';
           return w !== 'shell' && w !== 'secondary';
         })
       : projs;
+    const tracers = mgr ? mgr.fx.tracers : null;
+    const now = performance.now();
     const activeIds = new Set();
 
+    // 服务器只给位置：每枚弹只留一条曳光带（所有带画在同一个网格里），
+    // 没有单独的弹体网格。
     for (const p of remote) {
       activeIds.add(p.id);
       let entry = this._projectileMeshes.get(p.id);
       if (!entry) {
-        const isMine = String(p.owner) === myId;
-        const vis = weaponVisuals(p.w || 'shell', isMine ? 'player' : 'enemy');
-        const mesh = new THREE.Mesh(
-          new THREE.SphereGeometry(vis.radius, 8, 8),
-          new THREE.MeshBasicMaterial({ color: vis.color }),
-        );
-        this.scene.add(mesh);
-
-        // Trail
-        const trailGeo = new THREE.BufferGeometry();
-        const trailPositions = new Float32Array(60 * 3);
-        trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPositions, 3));
-        const trailMat = new THREE.PointsMaterial({
-          color: vis.color,
-          size: vis.trailSize * 1.4,
-          transparent: true,
-          opacity: 0.85,
-        });
-        const trail = new THREE.Points(trailGeo, trailMat);
-        this.scene.add(trail);
-
-        entry = { mesh, trail, trailData: [] };
+        entry = {
+          trail: null, weapon: p.w || 'shell', owner: String(p.owner) === myId ? 'player' : 'enemy',
+          x: p.x, y: p.y, z: p.z, px: p.x, py: p.y, pz: p.z, t: now, dt: 0,
+        };
         this._projectileMeshes.set(p.id, entry);
+        this._spawnRemoteMuzzle(p);
       }
-      entry.mesh.position.set(p.x, p.y, p.z);
-
-      // Update trail
-      entry.trailData.push({ x: p.x, y: p.y, z: p.z });
-      if (entry.trailData.length > 60) entry.trailData.shift();
-      const positions = entry.trail.geometry.attributes.position.array;
-      for (let j = 0; j < 60; j++) {
-        if (j < entry.trailData.length) {
-          const tp = entry.trailData[j];
-          positions[j * 3] = tp.x;
-          positions[j * 3 + 1] = tp.y;
-          positions[j * 3 + 2] = tp.z;
-        } else {
-          positions[j * 3 + 1] = -100;
-        }
-      }
-      entry.trail.geometry.attributes.position.needsUpdate = true;
+      // 最近两帧的位置与间隔：弹从快照里消失时用来推算落水点
+      entry.px = entry.x; entry.py = entry.y; entry.pz = entry.z;
+      entry.x = p.x; entry.y = p.y; entry.z = p.z;
+      entry.dt = (now - entry.t) / 1000;
+      entry.t = now;
+      if (tracers) entry.trail = tracers.feed(entry.trail, entry.weapon, entry.owner, p.x, p.y, p.z);
     }
 
-    // Remove meshes for projectiles no longer in snapshot (safe pattern)
-    const toRemove = [];
+    // Shells that dropped out of the snapshot: let their tracer fade and (if they
+    // fell into the sea) schedule a splash — resolved once this snapshot's hit
+    // events are known (_resolveVanished).
     for (const [id, entry] of this._projectileMeshes) {
       if (!activeIds.has(id)) {
-        toRemove.push(id);
+        this._projectileMeshes.delete(id);
+        this._vanished.push(entry);
       }
-    }
-    for (const id of toRemove) {
-      const entry = this._projectileMeshes.get(id);
-      if (entry) {
-        this.scene.remove(entry.mesh);
-        this.scene.remove(entry.trail);
-        entry.trail.geometry.dispose();
-        entry.trail.material.dispose();
-      }
-      this._projectileMeshes.delete(id);
     }
   }
 
   _updateTorpedoVisuals(torps) {
     if (!this._torpedoVisuals) this._torpedoVisuals = {};
+    const foam = this.torpedoManager ? this.torpedoManager.fx.foam : null;
     const activeIds = new Set();
 
     for (const torp of torps) {
       activeIds.add(torp.id);
 
       if (!this._torpedoVisuals[torp.id]) {
-        const mesh = new THREE.Group();
-
-        const mpTorpedoMat = new THREE.MeshPhongMaterial({ color: 0x444444 });
-        applyHalfLambert(mpTorpedoMat);
-        const body = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.2, 0.2, 2.5, 8),
-          mpTorpedoMat
-        );
-        body.rotation.x = Math.PI / 2;
-        mesh.add(body);
-
-        const triShape = new THREE.Shape();
-        triShape.moveTo(0, -1.5);
-        triShape.lineTo(1.3, 1);
-        triShape.lineTo(-1.3, 1);
-        triShape.closePath();
-        const marker = new THREE.Mesh(
-          new THREE.ShapeGeometry(triShape),
-          new THREE.MeshBasicMaterial({ color: 0xff0000, side: THREE.DoubleSide, transparent: true, opacity: 0.85 })
-        );
-        marker.position.y = 3.0;
-        mesh.add(marker);
-
-        const trailGeo = new THREE.BufferGeometry();
-        const trailPositions = new Float32Array(60 * 3);
-        trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPositions, 3));
-        const trailMat = new THREE.PointsMaterial({ color: 0x88ddff, size: 1.2, transparent: true, opacity: 0.85 });
-        const trail = new THREE.Points(trailGeo, trailMat);
-        this.scene.add(trail);
-
+        const mesh = makeTorpedoMesh(String(torp.owner) === String(this._myId ?? '') ? 'player' : 'enemy');
         this.scene.add(mesh);
-
         this._torpedoVisuals[torp.id] = {
-          mesh, marker, trail, trailData: [],
-          prevX: torp.x, prevZ: torp.z,
+          mesh, marker: mesh.children[1], prevX: torp.x, prevZ: torp.z, wakeAcc: 0,
         };
       }
 
@@ -773,7 +816,8 @@ export class MultiplayerEngine {
       }
       const targetColor = isFriendly ? 0x00ffff : 0xff0000;
       if (entry.marker.material.color.getHex() !== targetColor) {
-        entry.marker.material.color.setHex(targetColor);
+        // 标记的材质是共享的：换成对应阵营的那一份，而不是改共享材质的颜色
+        entry.marker.material = makeTorpedoMarkerMaterial(isFriendly);
       }
 
       entry.mesh.position.set(torp.x, -0.5, torp.z);
@@ -781,29 +825,30 @@ export class MultiplayerEngine {
       // Calculate heading from movement direction
       const dx = torp.x - entry.prevX;
       const dz = torp.z - entry.prevZ;
-      if (Math.abs(dx) > 0.01 || Math.abs(dz) > 0.01) {
+      const moved = Math.hypot(dx, dz);
+      if (moved > 0.01) {
         entry.mesh.rotation.y = Math.atan2(dx, dz);
+      }
+
+      // 鱼雷身后的气泡尾迹：沿这两帧之间走过的那一段，每隔几米在水面上冒一点泡沫
+      if (foam && moved > 0) {
+        entry.wakeAcc += moved;
+        let n = 0;
+        while (entry.wakeAcc >= 3.5) { entry.wakeAcc -= 3.5; n++; }
+        for (let k = 0; k < n; k++) {
+          // 第 k 个间隔点在当前位置后面 (wakeAcc + k × 3.5) 米
+          const f = (entry.wakeAcc + k * 3.5) / moved;
+          foam.spawn(torp.x - dx * f + (Math.random() - 0.5) * 0.8, torp.z - dz * f + (Math.random() - 0.5) * 0.8,
+            (Math.random() - 0.5) * 0.5, (Math.random() - 0.5) * 0.5,
+            5 + Math.random() * 3, 1.3 + Math.random() * 0.8, 0.55);
+        }
       }
       entry.prevX = torp.x;
       entry.prevZ = torp.z;
-
-      // Update trail
-      entry.trailData.push({ x: torp.x, y: 0.1, z: torp.z });
-      if (entry.trailData.length > 60) entry.trailData.shift();
-      const positions = entry.trail.geometry.attributes.position.array;
-      for (let j = 0; j < 60; j++) {
-        if (j < entry.trailData.length) {
-          positions[j * 3] = entry.trailData[j].x;
-          positions[j * 3 + 1] = entry.trailData[j].y;
-          positions[j * 3 + 2] = entry.trailData[j].z;
-        } else {
-          positions[j * 3 + 1] = -100;
-        }
-      }
-      entry.trail.geometry.attributes.position.needsUpdate = true;
     }
 
-    // Remove torpedoes no longer in snapshot (safe pattern)
+    // Remove torpedoes no longer in snapshot (safe pattern). 几何与材质是所有
+    // 鱼雷共用的，不在这里释放。
     const toRemoveTorps = [];
     for (const id in this._torpedoVisuals) {
       if (!activeIds.has(Number(id))) {
@@ -813,13 +858,6 @@ export class MultiplayerEngine {
     for (const id of toRemoveTorps) {
       const entry = this._torpedoVisuals[id];
       this.scene.remove(entry.mesh);
-      entry.mesh.traverse(child => {
-        if (child.geometry) child.geometry.dispose();
-        if (child.material) child.material.dispose();
-      });
-      this.scene.remove(entry.trail);
-      entry.trail.geometry.dispose();
-      entry.trail.material.dispose();
       delete this._torpedoVisuals[id];
     }
   }
@@ -835,6 +873,8 @@ export class MultiplayerEngine {
         const level = snap.lvl || 1;
         const shipClass = snap.shipClass || null;
         const ship = new Ship(this.scene, level, shipClass);
+        // 别人的船：烟囱排烟按镜头距离分级（自己的船始终全量）
+        ship.fxPlayer = false;
         ship.mesh.position.set(snap.x, 0, snap.z);
         ship.mesh.rotation.y = snap.h;
 
@@ -882,11 +922,13 @@ export class MultiplayerEngine {
         entry.lastAlive = true;
         if (!entry.ship.mesh.visible) {
           entry.ship.mesh.visible = true;
-          // Rebuild ship mesh if it was destroyed during sink
+          // Rebuild ship mesh if it was destroyed during sink（旧模型的几何与
+          // 材质随 destroy() 一起释放）
           const level = snap.lvl || 1;
           const shipClass = snap.shipClass || null;
           entry.ship.destroy();
           const ship = new Ship(this.scene, level, shipClass);
+          ship.fxPlayer = false;
           ship.mesh.position.set(snap.x, 0, snap.z);
           ship.mesh.rotation.y = snap.h;
 
@@ -1174,15 +1216,58 @@ export class MultiplayerEngine {
     }
 
     // Update local ship mesh
-    if (this.localShip.ship) {
-      const diveY = this.localShip.ship.shipClass === 'submarine' ? -this.localShip.ship.diveDepth : 0;
-      this.localShip.ship.mesh.position.set(this.localShip.pos_x, diveY, this.localShip.pos_z);
-      this.localShip.ship.mesh.rotation.y = this.localShip.heading;
-      this.localShip.ship.heading = this.localShip.heading;
-      this.localShip.ship.velocityHeading = this.localShip.velocityHeading;
-      this.localShip.ship.speed = this.localShip.speed;
-      this.localShip.ship.position.set(this.localShip.pos_x, 0, this.localShip.pos_z);
-      this.localShip.ship.tickWake(dt);
+    const own = this.localShip.ship;
+    if (own) {
+      if (this.localShip.alive) {
+        const diveY = own.shipClass === 'submarine' ? -own.diveDepth : 0;
+        own.mesh.position.set(this.localShip.pos_x, diveY, this.localShip.pos_z);
+        own.mesh.rotation.y = this.localShip.heading;
+        own.heading = this.localShip.heading;
+        own.velocityHeading = this.localShip.velocityHeading;
+        own.speed = this.localShip.speed;
+        own.position.set(this.localShip.pos_x, 0, this.localShip.pos_z);
+        own.tickWake(dt);
+      } else {
+        // 被击沉了：殉爆、起火、带着姿态沉下去（这条路径上不经过 ship.update()）
+        own.updateSinking(dt);
+      }
+      // 烟囱排烟、损伤火焰（或沉没特效）
+      own.tickFx(dt);
+    }
+
+    // 其他舰船的水花与排烟：位置就是刚画在 mesh 上的插值位置，航速与运动方向取
+    // 最近一次服务器快照。没有尾迹的话，远处的船看起来像贴着水面滑行。
+    for (const id in this.otherShips) {
+      const entry = this.otherShips[id];
+      const os = entry.ship;
+      const snap = entry.lastSnap;
+      if (!os || !snap) continue;
+      if (!snap.alive) {
+        // 沉没中：推进姿态与特效
+        os.updateSinking(dt);
+        os.tickFx(dt);
+        continue;
+      }
+      os.position.set(os.mesh.position.x, 0, os.mesh.position.z);
+      os.heading = os.mesh.rotation.y;
+      os.velocityHeading = typeof snap.vh === 'number' ? snap.vh : os.heading;
+      os.speed = snap.spd || 0;
+      os.diveTransition = os.shipClass === 'submarine' ? Math.min(1, os.diveDepth / SUBMARINE.diveDepth) : 0;
+      os.tickWake(dt);
+      os.tickFx(dt);
+    }
+
+    // 远处炮弹的落水：推算出的落点到了时刻，就在那儿补一朵水柱
+    const pending = this._pendingSplashes;
+    if (pending.length) {
+      const fx = this._localProjMgr && this._localProjMgr.fx;
+      const now = performance.now();
+      for (let i = pending.length - 1; i >= 0; i--) {
+        if (pending[i].at <= now) {
+          if (fx) fx.splash(pending[i].x, pending[i].z, pending[i].power);
+          pending.splice(i, 1);
+        }
+      }
     }
 
     // Turret aiming & cooldown
@@ -1776,41 +1861,22 @@ export class MultiplayerEngine {
       this.torpedoManager = null;
     }
     if (this.localShip && this.localShip.ship) {
-      this.localShip.ship.mesh.traverse(child => {
-        if (child.geometry) child.geometry.dispose();
-        if (child.material) child.material.dispose();
-      });
       this.localShip.ship.destroy();
       this.localShip = null;
     }
-    for (const id in this.otherShips) {
-      this.otherShips[id].ship.destroy();
-    }
+    for (const id in this.otherShips) this.otherShips[id].ship.destroy();
     this.otherShips = {};
     this.interpolator.clear();
-    for (const [id, entry] of this._projectileMeshes) {
-      this.scene.remove(entry.mesh);
-      if (entry.trail) {
-        this.scene.remove(entry.trail);
-        entry.trail.geometry.dispose();
-        entry.trail.material.dispose();
-      }
-    }
-    this._projectileMeshes = new Map();
+    // 远程炮弹只剩曳光带，鱼雷的几何与材质是共用的：都不需要逐个释放。
+    this._projectileMeshes.clear();
+    this._vanished.length = 0;
+    this._pendingSplashes.length = 0;
     if (this._torpedoVisuals) {
-      for (const id in this._torpedoVisuals) {
-        const entry = this._torpedoVisuals[id];
-        this.scene.remove(entry.mesh);
-        entry.mesh.traverse(child => {
-          if (child.geometry) child.geometry.dispose();
-          if (child.material) child.material.dispose();
-        });
-        this.scene.remove(entry.trail);
-        entry.trail.geometry.dispose();
-        entry.trail.material.dispose();
-      }
+      for (const id in this._torpedoVisuals) this.scene.remove(this._torpedoVisuals[id].mesh);
       this._torpedoVisuals = {};
     }
+    // 上一局的烟、火、曳光带、残骸火全部清空
+    if (this.scene.userData._fx) this.scene.userData._fx.clear();
     // Drop ASW strike-plane meshes + hide the aim indicator; reset the local
     // cooldown mirror so a new round starts ready to drop.
     for (const entry of this._aswPlanes.values()) {

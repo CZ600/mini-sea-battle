@@ -1,11 +1,14 @@
 import * as THREE from 'three';
 import { LEVEL_CONFIG, getClassConfig } from './ship.js';
 import { applyCannonSpread, compensateDragPitch, aimAaMountAtPoint, getTurretFireData } from './turret.js';
-import { buildShipModel, createMarkerSprite, CLASS_NAMES } from './ship_model.js';
+import { buildShipModel, createMarkerSprite, CLASS_NAMES, disposeShipMesh } from './ship_model.js';
 import { BASE_MAX_SPEED, getMuzzleSpeed, getCannonDrag, SUBMARINE, getClassAa, getAaTier, AA_DRAG,
          getClassAsw, getAswTier, clampAswAim, ASW_MUZZLE_SPEED, ASW_DRAG, ASW_FUSE_DELAY, ASW_AIR,
          getSubDetectRange } from './config.js';
 import { AswStrikePlane } from './asw.js';
+import { ShipWake } from './wake.js';
+import { ShipFX, SinkMotion, applySinkPose } from './ship_fx.js';
+import { fxOf } from './fx.js';
 
 export const ENEMY_SCALE = {
   1:  { hp: 100,  damage: 20, count: 10, size: 10, score: 3 },
@@ -126,6 +129,8 @@ export class EnemyShip {
     this.mesh.position.set(x, 0, z);
     this.mesh.rotation.y = this.heading;
     this.scene.add(this.mesh);
+    // 航行水花：与玩家船同一套（wake.js）。船没了以后留在水里的泡沫会自己散掉。
+    this.wake = new ShipWake(this.scene, { length: cfg.length, width: cfg.width, shipClass: shipType, parent: this.mesh });
   }
 
   _buildMesh(cfg) {
@@ -145,6 +150,12 @@ export class EnemyShip {
     // 防空炮座（与玩家 Ship 同构的旋回/俯仰机构），由 updateAaDefense 驱动
     // —— 单人模式中敌方 AI 的自动防空火力。
     this.aaMounts = (model.aaMounts || []).map(t => ({ ...t }));
+
+    // 烟囱排烟与沉没特效（ship_fx.js）：与玩家的船同一套，粒子都在场景共用的池里。
+    this.shipFx = new ShipFX(fxOf(this.scene), this.mesh, {
+      funnels: model.funnels, firePoints: model.firePoints,
+      length: cfg.length, width: cfg.width, shipClass: this.shipType, deckY: model.deckY,
+    });
 
     const hpWidth = cfg.length * 0.6;
     this.hpBarBg = new THREE.Mesh(
@@ -359,6 +370,8 @@ export class EnemyShip {
     }
 
     this.mesh.rotation.y = this.heading;
+    this._tickWake(dt);
+    this._tickFx(dt);
 
     if (camera) {
       const hpPercent = this.hp / this.maxHp;
@@ -584,6 +597,76 @@ export class EnemyShip {
   retire() {
     for (const plane of this._aswPlanes) plane.destroy();
     this._aswPlanes = [];
+    // 船没了：尾迹不再延长，已有的泡沫自然散完再自己清掉。
+    if (this.wake) this.wake.release();
+  }
+
+  // 把当前的运动状态交给水花系统（位置取 mesh 的，AI 船的位置就存在那里）。
+  _tickWake(dt) {
+    if (!this.wake) return;
+    this.wake.tick(dt, {
+      x: this.mesh.position.x,
+      z: this.mesh.position.z,
+      heading: this.heading,
+      velocityHeading: this.heading,
+      speed: this.speed,
+      maxSpeed: this.maxSpeed,
+      dive: this.diveDepth,
+    });
+  }
+
+  // 烟囱排烟；船在沉没时是殉爆、火灾与船体周围的白沫（ship_fx.js）。
+  _tickFx(dt) {
+    if (!this.shipFx) return;
+    const m = this._sinkMotion;
+    this.shipFx.tick(dt, {
+      x: this.mesh.position.x,
+      z: this.mesh.position.z,
+      heading: this.heading,
+      velocityHeading: this.heading,
+      speed: this.speed,
+      maxSpeed: this.maxSpeed,
+      dive: this.diveDepth,
+      hpFrac: 1,                       // AI 舰船不按血量起火
+      alive: this.alive,
+      player: false,
+      sinkProgress: m ? m.progress : 1,
+      lowSide: m ? m.lowSide : 0,
+    });
+  }
+
+  // 被击沉：与玩家的船同一套（ship_fx.js）—— 先殉爆、起火，再带着姿态沉下去。
+  // 沉没期间的动画由 EnemyManager.update 驱动；沉完（sunk）由它撤掉模型。
+  beginSink() {
+    if (!this.alive) return;
+    this.alive = false;
+    this.sinking = true;
+    this.sinkTimer = 0;
+    this.speed = 0;
+    // 血条与阵营标记不跟着船一起沉
+    for (const o of [this.hpBarBg, this.hpBarFill, this.factionMarker]) {
+      if (o) o.visible = false;
+    }
+    const m = this._sinkMotion || (this._sinkMotion = new SinkMotion());
+    m.start(this.shipLength, this._deckY ?? 2);
+    if (this.shipFx) this.shipFx.startSinking(this._turretBodies.map((g) => g.position));
+  }
+
+  updateSinking(dt) {
+    const m = this._sinkMotion;
+    if (!m || !m.active) return;
+    m.advance(dt);
+    applySinkPose(this.mesh, this.heading, m.pose());
+    this.sinkTimer = m.t;
+    if (m.done) {
+      m.active = false;
+      this.sinking = false;
+      this.sunk = true;
+      this.mesh.visible = false;
+      if (this.shipFx) {
+        this.shipFx.finishSinking({ x: this.mesh.position.x, z: this.mesh.position.z, heading: this.heading });
+      }
+    }
   }
 
   // Automatic AA point-defense for this enemy ship — the mirror of the solo
@@ -685,7 +768,6 @@ export class EnemyManager {
     this.scene = scene;
     this.terrain = terrain;
     this.enemies = [];
-    this.explosions = [];
   }
 
   // Pick a water position in the annulus [minDist, SOLO_SPAWN_MAX_DIST]
@@ -720,8 +802,8 @@ export class EnemyManager {
   //   level >= 3 -> 10 ships                   (was 5 turrets + 10 ships)
   // Spawn positions use the [600m/700m, 1500m] annulus (keep-out radius drops to
   // 600m for levels < 4) so enemies never appear too close but stay within reach.
+  // 上一波还在沉的船留在这里继续沉完（它们不算活着的敌人），由 update() 沉完再撤。
   spawn(playerPos, level = 1) {
-    this.clear();
     const scale = ENEMY_SCALE[level] || ENEMY_SCALE[10];
     const count = level < 3 ? scale.count : 10;
     const enemyShipLevel = Math.max(1, level - 1);
@@ -752,33 +834,22 @@ export class EnemyManager {
 
   update(dt, playerPos, playerHeading, playerSpeed, projectileManager, camera, torpedoManager) {
     for (const enemy of this.enemies) {
-      if (!enemy.alive) continue;
-
-      // All enemies are ships now (turrets removed); drive each through its
-      // own AI state machine.
-      enemy.updateShip(dt, playerPos, playerHeading, playerSpeed, projectileManager, camera, torpedoManager);
-    }
-
-    for (let i = this.explosions.length - 1; i >= 0; i--) {
-      const e = this.explosions[i];
-      e.lifetime += dt;
-      const progress = e.lifetime / e.duration;
-      if (progress >= 1) {
-        this.scene.remove(e.mesh);
-        e.mesh.traverse(child => {
-          if (child.geometry) child.geometry.dispose();
-          if (child.material) child.material.dispose();
-        });
-        this.explosions.splice(i, 1);
-        continue;
+      if (enemy.alive) {
+        // All enemies are ships now (turrets removed); drive each through its
+        // own AI state machine.
+        enemy.updateShip(dt, playerPos, playerHeading, playerSpeed, projectileManager, camera, torpedoManager);
+      } else if (enemy.sinking) {
+        // 沉没中的船：推进姿态与特效（殉爆、火灾、船体周围的白沫）
+        enemy.updateSinking(dt);
+        enemy._tickFx(dt);
       }
-      const s = 1 + progress * e.maxSize;
-      e.mesh.scale.set(s, s, s);
-      e.mesh.traverse(child => {
-        if (child.material && child.material.opacity !== undefined) {
-          child.material.opacity = 1 - progress;
-        }
-      });
+    }
+    // 沉完的船：撤掉模型、释放显存
+    for (let i = this.enemies.length - 1; i >= 0; i--) {
+      if (this.enemies[i].sunk) {
+        this._remove(this.enemies[i]);
+        this.enemies.splice(i, 1);
+      }
     }
   }
 
@@ -786,64 +857,25 @@ export class EnemyManager {
     return this.enemies.filter(e => e.alive).length;
   }
 
+  // 撤掉一艘船：模型从场景里拿走并释放几何与材质（材质是每艘船单独实例的）。
+  _remove(enemy) {
+    this.scene.remove(enemy.mesh);
+    disposeShipMesh(enemy.mesh);
+    if (enemy.wake) { enemy.wake.destroy(); enemy.wake = null; }
+  }
+
   clear() {
     for (const e of this.enemies) {
       if (e.retire) e.retire();
-      this.scene.remove(e.mesh);
-    }
-    for (const e of this.explosions) {
-      this.scene.remove(e.mesh);
-      e.mesh.traverse(child => {
-        if (child.geometry) child.geometry.dispose();
-        if (child.material) child.material.dispose();
-      });
+      this._remove(e);
     }
     this.enemies = [];
-    this.explosions = [];
   }
 
+  // 击沉一艘敌舰：不再瞬间消失、换成一团火球，而是像玩家的船一样殉爆、
+  // 起火、带着姿态沉下去（ship_fx.js），海面上留下油火与残骸。
   destroyEnemy(enemy) {
     if (enemy.retire) enemy.retire();
-    const pos = enemy.mesh.position.clone();
-    pos.y += enemy.size / 2;
-    this._createExplosion(pos, enemy.size);
-    enemy.alive = false;
-    this.scene.remove(enemy.mesh);
-  }
-
-  _createExplosion(position, size = 10) {
-    const group = new THREE.Group();
-
-    const sphere = new THREE.Mesh(
-      new THREE.SphereGeometry(1, 8, 8),
-      new THREE.MeshBasicMaterial({ color: 0xff6600, transparent: true, opacity: 1 })
-    );
-    group.add(sphere);
-
-    const core = new THREE.Mesh(
-      new THREE.SphereGeometry(0.5, 6, 6),
-      new THREE.MeshBasicMaterial({ color: 0xffcc00, transparent: true, opacity: 1 })
-    );
-    group.add(core);
-
-    const count = 20;
-    const positions = new Float32Array(count * 3);
-    for (let i = 0; i < count * 3; i++) positions[i] = (Math.random() - 0.5) * 2;
-    const pGeo = new THREE.BufferGeometry();
-    pGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    const particles = new THREE.Points(pGeo,
-      new THREE.PointsMaterial({ color: 0xffaa00, size: 2, transparent: true, opacity: 1 })
-    );
-    group.add(particles);
-
-    const smoke = new THREE.Mesh(
-      new THREE.SphereGeometry(1.5, 6, 6),
-      new THREE.MeshBasicMaterial({ color: 0x444444, transparent: true, opacity: 0.6 })
-    );
-    group.add(smoke);
-
-    group.position.copy(position);
-    this.scene.add(group);
-    this.explosions.push({ mesh: group, lifetime: 0, duration: 1.0, maxSize: size });
+    enemy.beginSink();
   }
 }

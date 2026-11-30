@@ -13,6 +13,7 @@ import { AudioManager } from './audio.js';
 import { ShipSkills } from './skills.js';
 import { updateFpsEMA } from './fps.js';
 import { getMuzzleSpeed, getCannonDrag } from './config.js';
+import { disposeShipMesh } from './ship_model.js';
 import { Squadron, CarrierAirWing, SquadronManager } from './aircraft.js';
 import { CARRIER, getAirGroupConfig } from './config.js';
 import {
@@ -227,7 +228,8 @@ export class GameEngine {
     this._resetCarrierState();
     // Clear leftover team-mode units from a previous team battle.
     for (const u of this.teamUnits) {
-      if (u.mesh) this.scene.remove(u.mesh);
+      if (u.mesh) { this.scene.remove(u.mesh); disposeShipMesh(u.mesh); }
+      if (u.wake) { u.wake.destroy(); u.wake = null; }
     }
     this.teamUnits = [];
     this.friendlies = [];
@@ -329,7 +331,8 @@ export class GameEngine {
     this._resetCarrierState();
     // Tear down any prior team units.
     for (const u of this.teamUnits) {
-      if (u.mesh) this.scene.remove(u.mesh);
+      if (u.mesh) { this.scene.remove(u.mesh); disposeShipMesh(u.mesh); }
+      if (u.wake) { u.wake.destroy(); u.wake = null; }
     }
     this.teamUnits = [];
     this.friendlies = [];
@@ -489,16 +492,16 @@ export class GameEngine {
   //   - enemy-tagged shots/torpedoes hitting wingmen
   // Same-faction hits (player vs wingman, red vs red) are simply never matched,
   // which gives us friendly-fire immunity for free. Finally, any unit that
-  // reached 0 hp is sunk (mesh removed, marked dead).
+  // reached 0 hp is sunk (殉爆、起火、沉下去，见 ship_fx.js).
   _applyTeamDamage() {
     const wingmen = this.friendlies.filter(u => u instanceof FriendlyAIShip && u.alive);
 
+    // 命中翼舰：扣血、放爆炸声。爆炸特效由调用方按弹种给。
     const tryHit = (px, py, pz, damage) => {
       for (const u of wingmen) {
         if (!u.alive) continue;
         if (this._pointHitsTeamUnit(u, px, py, pz)) {
           u.takeDamage(damage);
-          this.projectileManager._explode(new THREE.Vector3(px, py, pz), 0xff4400, 5);
           if (this.audio) this.audio.playExplosion(this._distToPlayer(px, pz));
           return true;
         }
@@ -510,14 +513,12 @@ export class GameEngine {
     const projs = this.projectileManager.projectiles;
     for (let i = projs.length - 1; i >= 0; i--) {
       const p = projs[i];
-      if (!p.mesh || !p.mesh.parent) continue;
       if (p.owner !== 'enemy') continue;            // only red shots can hit wingmen
-      const px = p.mesh.position.x, py = p.mesh.position.y, pz = p.mesh.position.z;
+      const { x: px, y: py, z: pz } = p.pos;
       if (py <= 0) continue;
       if (tryHit(px, py, pz, p.damage)) {
-        this.scene.remove(p.mesh);
-        if (p.trail) this.scene.remove(p.trail);
-        projs.splice(i, 1);
+        // 爆炸并撤掉这枚弹（它身后留在空中的曳光带自己散掉）
+        this.projectileManager.retire(p, 'hull');
       }
     }
 
@@ -532,6 +533,8 @@ export class GameEngine {
         if (py > 0.5) continue;                      // torpedoes run at/below the surface
         const dmg = (30 + (t.tier || 1) * 15) * 2;
         if (tryHit(px, py, pz, dmg)) {
+          this.projectileManager.spawnExplosion(
+            { x: px, y: 0.6, z: pz }, 'torpedo', 1.2, { x: Math.sin(t.heading), y: 0, z: Math.cos(t.heading) });
           this.scene.remove(t.mesh);
           torps.splice(i, 1);
         }
@@ -541,14 +544,10 @@ export class GameEngine {
     // Sink any unit (wingman or red) that just reached 0 hp.
     for (const u of this.teamUnits) {
       if (u.alive && u.hp <= 0) {
-        u.alive = false;
         // Dispose in-flight ASW strike planes before the unit stops ticking.
         if (u.retire) u.retire();
-        this.scene.remove(u.mesh);
+        u.beginSink();
         this.enemiesDestroyed++;
-        const pos = u.mesh.position.clone();
-        pos.y += (u.size || 10) / 2;
-        this.projectileManager._explode(pos, 0xff6600, (u.size || 10));
         // Player-sunk red → kill feedback. (Wingmen deaths are not "kills".)
         if (this.reds.includes(u) && this.onHitFeedback) {
           this.onHitFeedback({ type: 'kill', score: u.scoreValue ?? 0 });
@@ -777,12 +776,16 @@ export class GameEngine {
     }
     this._updateTorpedoCooldowns(dt);
 
-    // Drive all team AI units.
+    // Drive all team AI units. 沉没中的继续推进姿态与特效（殉爆、火灾、白沫）。
     const playerAdapter = this.friendlies[0];
     const ppos = { x: playerAdapter.x, z: playerAdapter.z, y: playerAdapter.y };
     for (const u of this.teamUnits) {
-      if (!u.alive) continue;
-      u.updateShip(dt, ppos, playerAdapter.heading, playerAdapter.speed, this.projectileManager, this.camera, this.torpedoManager);
+      if (u.alive) {
+        u.updateShip(dt, ppos, playerAdapter.heading, playerAdapter.speed, this.projectileManager, this.camera, this.torpedoManager);
+      } else if (u.sinking) {
+        u.updateSinking(dt);
+        u._tickFx(dt);
+      }
     }
     // Enemy strike aircraft (the AA target) — same as the solo loop.
     this._updateEnemySquadrons(dt);
@@ -2327,11 +2330,14 @@ export class GameEngine {
     this._resetCarrierState();
     // Team-mode units aren't owned by EnemyManager; remove their meshes.
     for (const u of this.teamUnits) {
-      if (u.mesh) this.scene.remove(u.mesh);
+      if (u.mesh) { this.scene.remove(u.mesh); disposeShipMesh(u.mesh); }
+      if (u.wake) { u.wake.destroy(); u.wake = null; }
     }
     this.teamUnits = [];
     this.friendlies = [];
     this.reds = [];
+    // 场景共用的特效池（烟、火、曳光带……）跟着渲染器一起收掉。
+    if (this.scene.userData._fx) this.scene.userData._fx.dispose();
     if (this.renderer) this.renderer.dispose();
     if (this.aswIndicator) this.aswIndicator.destroy();
     for (const strike of this._aswStrikes) strike.destroy();

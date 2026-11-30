@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { applyHalfLambert } from './scene.js';
+import { fxOf } from './fx.js';
 
 export const TORPEDO_TIERS = {
   1: { speed: 22.2, range: 400, baseCooldown: 8 },
@@ -14,6 +15,8 @@ const TORPEDO_Y = -0.5;
 const TORPEDO_RADIUS = 0.2;
 const TORPEDO_LENGTH = 2.5;
 const HIT_RADIUS = 3;
+// 鱼雷尾迹：每前进这么远，在水面上冒出一点泡沫（螺旋桨搅出的气泡浮上来）。
+const WAKE_SPACING = 3.5;
 
 export function getTorpedoStats(tier, level) {
   const base = TORPEDO_TIERS[tier];
@@ -37,6 +40,82 @@ export function calcSpreadAngles(tubeCount, spread) {
   return angles;
 }
 
+// 所有鱼雷共用的几何与材质（以前每条鱼雷各建一份，射完再逐个释放）。
+let _parts = null;
+function torpedoParts() {
+  if (_parts) return _parts;
+  const bodyMat = new THREE.MeshPhongMaterial({ color: 0x444444 });
+  applyHalfLambert(bodyMat);
+  const bodyGeo = new THREE.CylinderGeometry(TORPEDO_RADIUS, TORPEDO_RADIUS, TORPEDO_LENGTH, 8);
+  const triShape = new THREE.Shape();
+  triShape.moveTo(0, -1.5);
+  triShape.lineTo(1.3, 1);
+  triShape.lineTo(-1.3, 1);
+  triShape.closePath();
+  const markerGeo = new THREE.ShapeGeometry(triShape);
+  const markerMat = {
+    player: new THREE.MeshBasicMaterial({ color: 0x00ffff, side: THREE.DoubleSide, transparent: true, opacity: 0.85 }),
+    enemy: new THREE.MeshBasicMaterial({ color: 0xff0000, side: THREE.DoubleSide, transparent: true, opacity: 0.85 }),
+  };
+  _parts = { bodyMat, bodyGeo, markerGeo, markerMat };
+  return _parts;
+}
+
+// 建一条鱼雷的模型（外壳 + 水面上的三角标记）。
+export function makeTorpedoMesh(owner) {
+  const p = torpedoParts();
+  const mesh = new THREE.Group();
+  const body = new THREE.Mesh(p.bodyGeo, p.bodyMat);
+  body.rotation.x = Math.PI / 2;
+  mesh.add(body);
+  const marker = new THREE.Mesh(p.markerGeo, p.markerMat[owner === 'player' ? 'player' : 'enemy']);
+  marker.position.y = 3.0;
+  mesh.add(marker);
+  return mesh;
+}
+
+// 鱼雷上方三角标记的材质：两种阵营各一份，所有鱼雷共享。
+export function makeTorpedoMarkerMaterial(friendly) {
+  return torpedoParts().markerMat[friendly ? 'player' : 'enemy'];
+}
+
+// 扇形瞄准面的几何按张角缓存（管数 × 散布只有十来种组合）；以前每帧重建一次
+// 几何与材质。几何是单位半径的扇形，朝向与大小由节点的旋转与缩放给出。
+const _fanGeos = new Map();
+function fanGeometry(halfAngle) {
+  const key = Math.round(halfAngle * 1000);
+  let geo = _fanGeos.get(key);
+  if (geo) return geo;
+  const segs = 24;
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 0);
+  // 航向 a 在扇形平面上的坐标是 (sin a, −cos a)；从航向 0 画到 2 × halfAngle
+  for (let i = 0; i <= segs; i++) {
+    const a = (2 * halfAngle * i) / segs;
+    shape.lineTo(Math.sin(a), -Math.cos(a));
+  }
+  shape.closePath();
+  geo = new THREE.ShapeGeometry(shape);
+  _fanGeos.set(key, geo);
+  return geo;
+}
+
+const _fanMat = new THREE.MeshBasicMaterial({
+  color: 0xffaa00, transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false,
+});
+const _aimMat = new THREE.MeshBasicMaterial({
+  color: 0x00ff88, transparent: true, opacity: 0.25, side: THREE.DoubleSide, depthWrite: false,
+});
+
+// 把单位扇形摆到地面上：顶点在 origin，从航向 aimYaw − halfAngle 张到 aimYaw + halfAngle。
+function placeFan(mesh, origin, aimYaw, halfAngle, radius) {
+  // 先在扇形平面里转（rotation.z），让扇形从航向 aimYaw − halfAngle 张开；再绕
+  // x 轴放平（rotation.x = −90°）—— XYZ 顺序下正好先 z 后 x。
+  mesh.rotation.set(-Math.PI / 2, 0, aimYaw - halfAngle);
+  mesh.scale.setScalar(radius);
+  mesh.position.set(origin.x, 1.5, origin.z);
+}
+
 export class TorpedoManager {
   constructor(scene, terrain, audio) {
     this.scene = scene;
@@ -45,6 +124,8 @@ export class TorpedoManager {
     this.torpedoes = [];
     this.fanArcs = [];
     this._aimFan = null;
+    // 鱼雷命中时的爆炸、身后的气泡尾迹（fx.js）
+    this.fx = fxOf(scene);
   }
 
   // damageMul scales the tier-formula hit damage — used by AIRCRAFT torpedo
@@ -57,45 +138,13 @@ export class TorpedoManager {
 
     for (const offsetAngle of angles) {
       const angle = heading + offsetAngle;
-
-      const mesh = new THREE.Group();
-
-      const torpedoBodyMat = new THREE.MeshPhongMaterial({ color: 0x444444 });
-      applyHalfLambert(torpedoBodyMat);
-      const body = new THREE.Mesh(
-        new THREE.CylinderGeometry(TORPEDO_RADIUS, TORPEDO_RADIUS, TORPEDO_LENGTH, 8),
-        torpedoBodyMat
-      );
-      body.rotation.x = Math.PI / 2;
-      mesh.add(body);
-
-      const triShape = new THREE.Shape();
-      triShape.moveTo(0, -1.5);
-      triShape.lineTo(1.3, 1);
-      triShape.lineTo(-1.3, 1);
-      triShape.closePath();
-      const markerColor = owner === 'player' ? 0x00ffff : 0xff0000;
-      const marker = new THREE.Mesh(
-        new THREE.ShapeGeometry(triShape),
-        new THREE.MeshBasicMaterial({ color: markerColor, side: THREE.DoubleSide, transparent: true, opacity: 0.85 })
-      );
-      marker.position.y = 3.0;
-      mesh.add(marker);
-
-      const trailGeo = new THREE.BufferGeometry();
-      const trailPositions = new Float32Array(60 * 3);
-      trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPositions, 3));
-      const trailMat = new THREE.PointsMaterial({ color: 0x88ddff, size: 1.2, transparent: true, opacity: 0.85 });
-      const trail = new THREE.Points(trailGeo, trailMat);
-      this.scene.add(trail);
-
+      const mesh = makeTorpedoMesh(owner);
       mesh.position.set(origin.x, TORPEDO_Y, origin.z);
       mesh.rotation.y = angle;
       this.scene.add(mesh);
 
       this.torpedoes.push({
         mesh,
-        trail,
         heading: angle,
         velocity: new THREE.Vector3(
           Math.sin(angle) * stats.speed,
@@ -108,42 +157,39 @@ export class TorpedoManager {
         owner,
         tier,
         damageMul,
-        trailData: [],
+        wakeAcc: 0,
       });
     }
 
     if (angles.length > 1) {
-      const minA = angles[0];
-      const maxA = angles[angles.length - 1];
-      const fanRadius = stats.range * 0.25;
-      const segs = 24;
-      const fanShape = new THREE.Shape();
-      fanShape.moveTo(0, 0);
-      for (let i = 0; i <= segs; i++) {
-        const a = heading + minA + (maxA - minA) * i / segs;
-        fanShape.lineTo(Math.sin(a) * fanRadius, -Math.cos(a) * fanRadius);
-      }
-      fanShape.closePath();
-      const fanMesh = new THREE.Mesh(
-        new THREE.ShapeGeometry(fanShape),
-        new THREE.MeshBasicMaterial({ color: 0xffaa00, transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false })
-      );
-      fanMesh.rotation.x = -Math.PI / 2;
-      fanMesh.position.set(origin.x, 1.5, origin.z);
+      const halfAngle = (angles[angles.length - 1] - angles[0]) / 2;
+      const fanMesh = new THREE.Mesh(fanGeometry(halfAngle), _fanMat);
+      placeFan(fanMesh, origin, heading, halfAngle, stats.range * 0.25);
       this.scene.add(fanMesh);
       this.fanArcs.push({ mesh: fanMesh, life: 2.0 });
     }
   }
 
   update(dt, ship, enemies) {
+    const fx = this.fx;
     for (let i = this.torpedoes.length - 1; i >= 0; i--) {
       const t = this.torpedoes[i];
 
       t.distanceTraveled += t.speed * dt;
-      t.mesh.position.addScaledVector(t.velocity, dt);
+      const pos = t.mesh.position;
+      pos.addScaledVector(t.velocity, dt);
 
-      this._updateTrail(t);
+      // 气泡尾迹：水面上的一条白沫，跟着鱼雷往前伸
+      t.wakeAcc += t.speed * dt;
+      while (t.wakeAcc >= WAKE_SPACING) {
+        t.wakeAcc -= WAKE_SPACING;
+        fx.foam.spawn(pos.x + (Math.random() - 0.5) * 0.8, pos.z + (Math.random() - 0.5) * 0.8,
+          (Math.random() - 0.5) * 0.5, (Math.random() - 0.5) * 0.5,
+          5 + Math.random() * 3, 1.3 + Math.random() * 0.8, 0.55);
+      }
 
+      // 鱼雷的航向：命中时火星与碎片顺着它喷
+      const dir = { x: Math.sin(t.heading), y: 0, z: Math.cos(t.heading) };
       let hit = false;
 
       if (t.owner === 'player') {
@@ -157,8 +203,8 @@ export class TorpedoManager {
           // mirroring server torpedo.py (half_w + R / half_l + R).
           let hitEnemy;
           if (enemy.type === 'ship') {
-            const relX = t.mesh.position.x - ep.x;
-            const relZ = t.mesh.position.z - ep.z;
+            const relX = pos.x - ep.x;
+            const relZ = pos.z - ep.z;
             const h = enemy.heading;
             const cosH = Math.cos(h);
             const sinH = Math.sin(h);
@@ -167,8 +213,8 @@ export class TorpedoManager {
             hitEnemy = Math.abs(localX) < (enemy.shipWidth  || enemy.size) / 2 + HIT_RADIUS &&
                        Math.abs(localZ) < (enemy.shipLength || enemy.size) / 2 + HIT_RADIUS;
           } else {
-            const dx = t.mesh.position.x - ep.x;
-            const dz = t.mesh.position.z - ep.z;
+            const dx = pos.x - ep.x;
+            const dz = pos.z - ep.z;
             const dist = Math.sqrt(dx * dx + dz * dz);
             hitEnemy = dist < HIT_RADIUS + enemy.size / 2;
           }
@@ -177,7 +223,8 @@ export class TorpedoManager {
             // Aircraft torpedoes carry a damage multiplier (airTorpedoDamageMul);
             // ship-launched ones use the bare tier formula.
             enemy.takeDamage((50 + t.tier * 20) * 2 * (t.damageMul || 1.0));
-            if (this.audio) this.audio.playTorpedoHit(this._distToPlayer(t.mesh.position, ship));
+            fx.explosion(pos.x, 0.6, pos.z, 'torpedo', 1 + (t.tier || 1) * 0.15, dir);
+            if (this.audio) this.audio.playTorpedoHit(this._distToPlayer(pos, ship));
             hit = true;
             break;
           }
@@ -189,8 +236,8 @@ export class TorpedoManager {
         // OBB in the player ship's local frame, expanded by HIT_RADIUS —
         // matches the cannon hitbox and avoids the circular approximation
         // that stretched the hit area along the ship's longer axis.
-        const relX = t.mesh.position.x - sp.x;
-        const relZ = t.mesh.position.z - sp.z;
+        const relX = pos.x - sp.x;
+        const relZ = pos.z - sp.z;
         const h = ship.heading;
         const cosH = Math.cos(h);
         const sinH = Math.sin(h);
@@ -199,22 +246,17 @@ export class TorpedoManager {
         if (Math.abs(localX) < ship.shipWidth / 2 + HIT_RADIUS &&
             Math.abs(localZ) < ship.shipLength / 2 + HIT_RADIUS) {
           ship.takeDamage((30 + t.tier * 15) * 2);
-          if (this.audio) this.audio.playTorpedoHit(this._distToPlayer(t.mesh.position, ship));
+          fx.explosion(pos.x, 0.6, pos.z, 'torpedo', 1 + (t.tier || 1) * 0.15, dir);
+          if (this.audio) this.audio.playTorpedoHit(this._distToPlayer(pos, ship));
           hit = true;
         }
       }
 
+      // 航程走完：燃料耗尽，沉下去（最后冒一串气泡）
       if (t.distanceTraveled >= t.range) hit = true;
 
       if (hit) {
         this.scene.remove(t.mesh);
-        t.mesh.traverse(child => {
-          if (child.geometry) child.geometry.dispose();
-          if (child.material) child.material.dispose();
-        });
-        this.scene.remove(t.trail);
-        t.trail.geometry.dispose();
-        t.trail.material.dispose();
         this.torpedoes.splice(i, 1);
       }
     }
@@ -224,11 +266,9 @@ export class TorpedoManager {
       f.life -= dt;
       if (f.life <= 0) {
         this.scene.remove(f.mesh);
-        f.mesh.geometry.dispose();
-        f.mesh.material.dispose();
         this.fanArcs.splice(i, 1);
       } else {
-        f.mesh.material.opacity = 0.35 * (f.life / 2.0);
+        _fanMat.opacity = 0.35 * (f.life / 2.0);
       }
     }
   }
@@ -249,81 +289,30 @@ export class TorpedoManager {
     if (!visible) {
       if (this._aimFan) {
         this.scene.remove(this._aimFan);
-        this._aimFan.geometry.dispose();
-        this._aimFan.material.dispose();
         this._aimFan = null;
       }
       return;
     }
 
     const angles = calcSpreadAngles(tubeCount, spread);
-    const minA = angles.length > 1 ? angles[0] : -2 * Math.PI / 180;
-    const maxA = angles.length > 1 ? angles[angles.length - 1] : 2 * Math.PI / 180;
-    const fanRadius = range * 0.25;
-    const segs = 24;
-    const fanShape = new THREE.Shape();
-    fanShape.moveTo(0, 0);
-    for (let i = 0; i <= segs; i++) {
-      const a = aimYaw + minA + (maxA - minA) * i / segs;
-      fanShape.lineTo(Math.sin(a) * fanRadius, -Math.cos(a) * fanRadius);
+    const halfAngle = angles.length > 1 ? (angles[angles.length - 1] - angles[0]) / 2 : 2 * Math.PI / 180;
+    if (!this._aimFan) {
+      this._aimFan = new THREE.Mesh(fanGeometry(halfAngle), _aimMat);
+      this.scene.add(this._aimFan);
+    } else {
+      this._aimFan.geometry = fanGeometry(halfAngle);
     }
-    fanShape.closePath();
-
-    if (this._aimFan) {
-      this.scene.remove(this._aimFan);
-      this._aimFan.geometry.dispose();
-      this._aimFan.material.dispose();
-    }
-    this._aimFan = new THREE.Mesh(
-      new THREE.ShapeGeometry(fanShape),
-      new THREE.MeshBasicMaterial({ color: 0x00ff88, transparent: true, opacity: 0.25, side: THREE.DoubleSide, depthWrite: false })
-    );
-    this._aimFan.rotation.x = -Math.PI / 2;
-    this._aimFan.position.set(origin.x, 1.5, origin.z);
-    this.scene.add(this._aimFan);
-  }
-
-  _updateTrail(t) {
-    const pos = t.mesh.position;
-    t.trailData.push({ x: pos.x, y: 0.1, z: pos.z });
-    if (t.trailData.length > 60) t.trailData.shift();
-
-    const positions = t.trail.geometry.attributes.position.array;
-    for (let j = 0; j < 60; j++) {
-      if (j < t.trailData.length) {
-        positions[j * 3] = t.trailData[j].x;
-        positions[j * 3 + 1] = t.trailData[j].y;
-        positions[j * 3 + 2] = t.trailData[j].z;
-      } else {
-        positions[j * 3 + 1] = -100;
-      }
-    }
-    t.trail.geometry.attributes.position.needsUpdate = true;
+    placeFan(this._aimFan, origin, aimYaw, halfAngle, range * 0.25);
   }
 
   destroy() {
-    for (const t of this.torpedoes) {
-      this.scene.remove(t.mesh);
-      t.mesh.traverse(child => {
-        if (child.geometry) child.geometry.dispose();
-        if (child.material) child.material.dispose();
-      });
-      this.scene.remove(t.trail);
-      t.trail.geometry.dispose();
-      t.trail.material.dispose();
-    }
+    for (const t of this.torpedoes) this.scene.remove(t.mesh);
     this.torpedoes = [];
     if (this._aimFan) {
       this.scene.remove(this._aimFan);
-      this._aimFan.geometry.dispose();
-      this._aimFan.material.dispose();
       this._aimFan = null;
     }
-    for (const f of this.fanArcs) {
-      this.scene.remove(f.mesh);
-      f.mesh.geometry.dispose();
-      f.mesh.material.dispose();
-    }
+    for (const f of this.fanArcs) this.scene.remove(f.mesh);
     this.fanArcs = [];
   }
 }

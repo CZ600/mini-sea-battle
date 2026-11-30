@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  OCEAN_WAVE_GLSL, SWELL_SPECTRUM, swellFoldBound, FOLD_FREE_LIMIT,
+  OCEAN_WAVE_GLSL, OCEAN_RESOLVE_GLSL, SWELL_SPECTRUM, swellFoldBound, FOLD_FREE_LIMIT,
   oceanField, oceanHeightAt, swellSpeed,
 } from '../src/game/ocean_waves.js';
 
@@ -108,6 +108,17 @@ describe('ocean wave field (single source for GPU and CPU)', () => {
     oceanField(x, z, 3, 9000, far);
     expect(Math.hypot(far.dispX, far.dispZ)).toBeLessThan(Math.hypot(near.dispX, near.dispZ));
     expect(Math.abs(far.slopeX) + Math.abs(far.slopeZ)).toBeLessThan(Math.abs(near.slopeX) + Math.abs(near.slopeZ));
+  });
+
+  it('gives surface-hugging geometry the same inversion as the CPU (OCEAN_RESOLVE_GLSL)', () => {
+    // 水花、艉流带贴的是"画出来的那片波面"：世界坐标 → 位移前坐标的反解必须
+    // 和 CPU 版 oceanHeightAt 用同一张谱（每列波一次调用），迭代次数有上限。
+    const calls = (OCEAN_RESOLVE_GLSL.match(/gwJ\s*\(/g) || []).length - 1;
+    expect(calls).toBe(SWELL_SPECTRUM.length);
+    expect(OCEAN_RESOLVE_GLSL).toContain('oceanSurfaceAt(');
+    expect(OCEAN_RESOLVE_GLSL).toMatch(/for\s*\(int it = 0; it < \d+; it\+\+\)/);
+    // 原有的入口不受影响
+    expect(OCEAN_WAVE_GLSL).toContain('float oceanHeight(');
   });
 
   it('follows deep-water dispersion', () => {

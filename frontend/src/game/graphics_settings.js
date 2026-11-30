@@ -19,6 +19,10 @@ export const GRAPHICS_QUALITY_LABELS = Object.freeze({
 
 const listeners = new Set();
 
+// 当前实际生效的档位（'high' | 'medium' | 'low'）。自动模式下渲染管线每次降档
+// 后写回这里，特效按它增减粒子数量。
+export const GRAPHICS_TIER = { value: 'high' };
+
 export function getGraphicsQuality() {
   try {
     const v = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null;

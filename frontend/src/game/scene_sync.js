@@ -1,15 +1,20 @@
 // 每帧渲染前的场景视觉同步。
 //
-// 两件事，都不触碰任何玩法逻辑：
+// 三件事，都不触碰任何玩法逻辑：
 //   1. 舰船浮态 —— 按 ocean_waves 的波高在船艏 / 艉 / 两舷采样，驱动模型
 //      内层节点的升沉、纵摇、横摇与转向横倾；
-//   2. 收集"不该出现在海面倒影里"的对象（界面叠加物、贴水面的泡沫）。
+//   2. 收集"不该出现在海面倒影里"的对象（界面叠加物、贴水面的泡沫）；
+//   3. 登记主相机与点粒子的像素比例，驱动船已沉没的尾迹继续老化。
 //
 // 约定：buildShipModel() 把舰船模型挂成
 //     group（逻辑变换：位置 + 航向）→ inner（浮态变换）→ 网格
 // 并在 group.userData.hull 登记船体尺寸。逻辑代码只读写 group，血条、
 // 名牌等直接挂在 group 下，不随船摇晃。
 import { oceanHeightAt, OCEAN_TIME } from './ocean_waves.js';
+
+// 点粒子换算成屏幕像素用的比例（投影矩阵的 y 缩放 × 画面高的一半），由
+// 渲染管线每帧更新；没有渲染管线时（单元测试）是个合理的默认值。
+export const POINT_SCALE = { value: 500 };
 
 // 离相机超过这个距离就不再更新浮态：那时 0.5m 的误差不到 1 像素。
 export const FLOAT_RANGE = 1500;
@@ -121,6 +126,17 @@ function isOverlay(obj) {
 export function updateSceneVisuals(scene, camera, dt, now = performance.now()) {
   if (scene.userData._visSyncAt === now) return false;
   scene.userData._visSyncAt = now;
+  // 主相机：水花等特效按它做远近分级。
+  scene.userData._mainCamera = camera;
+  // 船已经没了的尾迹（击沉的敌舰、退出的玩家）：泡沫继续老化，散完自清。
+  const fading = scene.userData._fadingWakes;
+  if (fading && fading.length) {
+    for (let i = fading.length - 1; i >= 0; i--) {
+      const w = fading[i];
+      w.tick(dt, null);
+      if (w.isSpent) w.destroy();
+    }
+  }
 
   const t = OCEAN_TIME.value;
   const overlay = scene.userData._overlayList || (scene.userData._overlayList = []);

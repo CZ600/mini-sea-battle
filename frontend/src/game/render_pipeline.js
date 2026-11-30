@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { SUN_DIR, CLOUD_BASE_GLSL, CLOUD_HEIGHT, updateSceneFog } from './atmosphere.js';
-import { getGraphicsQuality, subscribeGraphicsQuality } from './graphics_settings.js';
-import { updateSceneVisuals } from './scene_sync.js';
+import { getGraphicsQuality, subscribeGraphicsQuality, GRAPHICS_TIER } from './graphics_settings.js';
+import { updateSceneVisuals, POINT_SCALE } from './scene_sync.js';
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
 
 // 渲染管线。
@@ -289,6 +289,8 @@ export class RenderPipeline {
     updateSceneFog(scene, camera);
     this._prepareScene(scene, camera);
     this._ensureTargets();
+    // 点粒子（航行水花）的像素比例：随视野角（开镜时变窄）和实际渲染分辨率走
+    POINT_SCALE.value = camera.projectionMatrix.elements[5] * this._h * 0.5;
     this._updateCloudShadow(scene, camera);
 
     const preset = QUALITY_PRESETS[this._tier];
@@ -397,6 +399,7 @@ export class RenderPipeline {
     }
     const step = AUTO_LADDER[this._ladderIndex] || AUTO_LADDER[0];
     this._tier = step.tier;
+    GRAPHICS_TIER.value = step.tier;
     this._scale = step.scale;
     this.stats.tier = this._tier;
     this.stats.scale = this._scale;

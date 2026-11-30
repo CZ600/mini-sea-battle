@@ -166,23 +166,86 @@ void oceanField(vec2 p, float t, float dist,
   slope = vec2(0.0);
   vec4 jac = vec4(0.0);
 
-${SWELL_SPECTRUM.map((w) => {
+${waveCalls('gw')}
+
+  fold = (1.0 - jac.x) * (1.0 - jac.w) - jac.y * jac.z;
+}
+
+// 只要波高时的轻量入口：在"位移前"的坐标上求值（海面网格的顶点用它）。
+// 要贴到世界坐标 P 处的水面上，请用下面的 oceanSurfaceAt（P 处的水面来自
+// 上游的另一个点，直接取 h(P) 会差出几十厘米）。
+float oceanHeight(vec2 p, float t, float dist) {
+  float h; vec2 disp; vec2 slope; float fold;
+  oceanField(p, t, dist, h, disp, slope, fold);
+  return h;
+}
+`;
+
+// 谱里每一列波的一次调用。fn 是单列波的函数名（gw / gwJ），两者参数表相同。
+function waveCalls(fn) {
+  return SWELL_SPECTRUM.map((w) => {
     const lod = lodExpr(w);
     const amp = `${fmt(w.amp)} * ${w.mod}${lod === '1' ? '' : ` * ${lod}`}`;
     const steep = lod === '1' ? fmt(w.steep) : `${fmt(w.steep)} * ${lod}`;
     const dir = `vec2(${fmt(w.dir[0])}, ${fmt(w.dir[1])})`;
     const sign = w.warpAmt < 0 ? '-' : ' ';
-    return `  gw(p, ${amp}, ${dir}, ${fmt(w.length)}, ${steep}, ${sign}${w.warp} * ${fmt(Math.abs(w.warpAmt))}, t, h, disp, slope, jac);`;
-  }).join('\n')}
-
-  fold = (1.0 - jac.x) * (1.0 - jac.w) - jac.y * jac.z;
+    return `  ${fn}(p, ${amp}, ${dir}, ${fmt(w.length)}, ${steep}, ${sign}${w.warp} * ${fmt(Math.abs(w.warpAmt))}, t, h, disp, slope, jac);`;
+  }).join('\n');
 }
 
-// 只要波高时的轻量入口（水花 / 艉流带的顶点着色器用）。
-float oceanHeight(vec2 p, float t, float dist) {
-  float h; vec2 disp; vec2 slope; float fold;
-  oceanField(p, t, dist, h, disp, slope, fold);
-  return h;
+// 世界坐标处的波面（GPU 版的 oceanHeightAt），供水花、艉流带这类"贴在水面
+// 上的几何"使用。与 CPU 版做同样的牛顿反解：先由 P = q + disp(q) 解出 q，
+// 再取 q 处的波高与坡度。必须接在 OCEAN_WAVE_GLSL 之后（用到噪声与 WIND）。
+// 返回 (h, slope.x, slope.y, fold)，slope 是大尺度波面的坡度 (dy/dx, dy/dz)。
+export const OCEAN_RESOLVE_GLSL = /* glsl */`
+// 单列波，另给出水平位移对 q 的雅可比（各项 = Σ S·d_i·d_j·sin(f)）。
+void gwJ(vec2 p, float amp, vec2 dir, float L, float S, float warp, float t,
+         inout float h, inout vec2 disp, inout vec2 slope, inout vec3 jac) {
+  float k = 6.2831853 / L;
+  float c = 2.1 * sqrt(1.5613 * L);
+  float f = k * (dot(dir, p) - c * t) + k * warp;
+  float sf = sin(f);
+  float cf = cos(f);
+  disp  += dir * (S / k) * cf;
+  h     += amp * sf;
+  slope += dir * (k * amp * cf);
+  jac   += vec3(S * dir.x * dir.x, S * dir.x * dir.y, S * dir.y * dir.y) * sf;
+}
+
+void oceanFieldJ(vec2 p, float t, float dist,
+                 out float h, out vec2 disp, out vec2 slope, out vec3 jac) {
+  float warp1 = ${noiseFieldExpr('warp1')};
+  float warp2 = ${noiseFieldExpr('warp2')};
+  float modA = 0.62 + 0.68 * (${noiseFieldExpr('modA')} * 0.5 + 0.5);
+  float modB = 0.62 + 0.68 * (${noiseFieldExpr('modB')} * 0.5 + 0.5);
+  h = 0.0;
+  disp = vec2(0.0);
+  slope = vec2(0.0);
+  jac = vec3(0.0);
+${waveCalls('gwJ')}
+}
+
+// 三步迭代后 q 的残余误差在半米以内，对应几厘米的波高误差 —— 对贴水面的
+// 泡沫足够了（最后一步算出的波高对应上一步的 q，不再多算一次）。
+vec4 oceanSurfaceAt(vec2 P, float t, float dist) {
+  vec2 q = P;
+  float h; vec2 disp; vec2 slope; vec3 jac;
+  for (int it = 0; it < 3; it++) {
+    oceanFieldJ(q, t, dist, h, disp, slope, jac);
+    vec2 f = q + disp - P;
+    if (abs(f.x) + abs(f.y) < 0.003) break;
+    // J = I - ∂disp/∂q
+    float a = 1.0 - jac.x;
+    float b = -jac.y;
+    float d = 1.0 - jac.z;
+    float det = a * d - b * b;
+    if (abs(det) < 0.05) {
+      q -= f * 0.5;
+    } else {
+      q -= vec2((d * f.x - b * f.y) / det, (a * f.y - b * f.x) / det);
+    }
+  }
+  return vec4(h, slope.x, slope.y, (1.0 - jac.x) * (1.0 - jac.z) - jac.y * jac.y);
 }
 `;
 
